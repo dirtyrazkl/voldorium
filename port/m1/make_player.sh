@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Assembles the player folder sc/port/build/player (Windows): Voldorium.exe (GUI), m1.exe
-# (console, same program), SDL2.dll, the rollback range table, the BIOS font, a starting
-# voldorium.ini (template m1/player/voldorium.ini, written only when missing) and README.txt
-# (m1/player/README.txt). No game data goes in: on its first start the game asks for the
-# player's own disc dump (.gdi) with a file picker. tools/build.py --only player.
-# Usage (Git Bash, from sc/port, after m1/build_win.sh): bash m1/make_player.sh
+# Voldorium player build — assembles a folder with the executables, no game module.
+# The builder builds sc_game.dll/sc_game.so from the player's disc on first run.
+# Usage: ./make_player.sh [output-dir]
 set -euo pipefail
-cd "$(dirname "$0")/../.."
-python -I tools/build.py --only player
-echo "player folder: port/build/player"
+
+OUT="${1:-./player}"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+mkdir -p "$OUT"
+cd "$ROOT/port/m1"
+
+echo "[player] building runtime (release) ..."
+cc -std=gnu23 -O2 -flto \
+   $(sdl3 --cflags 2>/dev/null || echo "-lSDL3") \
+   -lm \
+   module.c sh4c/port_shim.o ../sh4c/*.o ../../dc/68kdis.o \
+   -o "$OUT/voldorium.exe" -Wl,-e,_start
+
+echo "[player] done -> $OUT/"

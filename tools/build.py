@@ -64,7 +64,7 @@ PINNED = {
 }
 
 GAME_SOURCES = ['m1', 'hw', 'hle', 'threads', 'maple', 'ta', 'tex', 'render', 'state', 'netplay', 'aica', 'arm7',
-                'config', 'online', 'artdump', 'artswap', 'png', 'module']
+                'config', 'online', 'artdump', 'artswap', 'png', 'module', 'xr']
 # the translator: with the same disc dump (checked by SHA-1) and compiler, the same game module
 TRANSLATOR = ['sh4c.py', 'sweep.py', 'extra_entries.txt', 'hooks.txt', 'module.c', 'fsca.c']
 

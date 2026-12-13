@@ -20,6 +20,7 @@
 #include "m1.h"
 #include "ta.h"
 #include <SDL2/SDL.h>
+#include "xr.h"
 #ifdef _WIN32
 /* Windows' opengl32 exports GL 1.1 only: the newer functions are loaded after the context is
    created (gl_load) and reached through these pointers */
@@ -1005,6 +1006,11 @@ int video_enabled(void)
 	for (int i = 0; i < 4; i++)
 		glEnableVertexAttribArray(i);
 	auto_quality();	/* first start: HI-RES PICTURES and TEXT for this graphics card */
+	if (getenv("M1_XR")) {
+		extern int xr_ready;
+		int nv = xr_init(win, glc);
+		printf(nv >= 0 ? "video: OpenXR (%d views)\n" : "video: OpenXR failed\n", nv);
+	}
 	/* Anime4K's shaders are compiled now, not at the first picture (half a second) */
 	if ((video_portraits() || video_text_mode() == 0) && a4k_ready())
 	{
@@ -4051,6 +4057,10 @@ static void render_frame_draw(TaCtx *c)
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo);
 	glBlitFramebuffer(0, 0, rw, rh, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo);
+	/* XR present (after the frame is resolved into resolve_tex) */
+	xri_resolve_fbo = resolve_fbo;
+	if (getenv("M1_XR"))
+		xr_present(resolve_tex, rw, rh);
 	for (int i = 0; i < nshots; i++)
 		if (shots[i] == rendered)
 		{
