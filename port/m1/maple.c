@@ -20,12 +20,19 @@
  *
  * Pad input: M1_PADS="frame:buttons[,frame:buttons...]" holds a button set from that maple
  * frame on (frames count controller condition requests); buttons are letters
- * a b x y s(tart) u d l r (D-pad), or "-" for none. Example: M1_PADS="600:s,610:-,900:a,905:-".
+ * a b x y s(tart) u d l r (D-pad), or "-" for none. Example: M1_PADS="600:s,610:-,900:a,905:-". The external pad feed (/dev/shm/vold-pad;
+tools/vold_inject.c writes it, and a head-tracker or VR bridge would too) adds buttons and
+analog sticks to both controller ports.
  */
 #include "m1.h"
 #include "ta.h"
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <fcntl.h>	/* the external pad feed (/dev/shm/vold-pad) */
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 u32 hw_reg(u32 addr);
 void hw_set(u32 addr, u32 value);
@@ -118,6 +125,37 @@ static void wstr(const char *s, u32 n)
 
 extern int m1_net_active;
 int video_port_b(void);
+
+/* ---- external pad feed ---- */
+/* The 16 bytes at /dev/shm/vold-pad that tools/vold_inject.c writes into (or a head-tracker or VR
+ * bridge writing them there): buttons and analog sticks merged into the controller condition reply,
+ * port a and b. Buttons are ORed with the window input; the sticks replace the centered 0x80. The
+ * magic gate: tools/vold_inject.c sets it on its first write, so stale bits left in the file by an
+ * earlier run never reach a machine that has not seen the tool. */
+struct pad_feed { u32 magic; u16 btn[2]; s8 ax[2], ay[2]; u32 seq; };
+#define PAD_FEED_MAGIC 0x564f5044u
+
+static const struct pad_feed *feed_map(void)	/* NULL without a feed, mapped once per process */
+{
+#ifdef __linux__
+	static struct pad_feed *f;
+	static int mapped;
+	if (!mapped)
+	{
+		mapped = 1;
+		const int fd = open("/dev/shm/vold-pad", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+		if (fd >= 0)
+		{
+			ftruncate(fd, sizeof(struct pad_feed));
+			void *m = mmap(NULL, sizeof(struct pad_feed), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			close(fd);
+			if (m != MAP_FAILED)
+				f = m;
+		}
+	}
+#endif
+	return f && f->magic == PAD_FEED_MAGIC ? f : NULL;
+}
 extern u16 net_pads[2];
 
 /* netplay.c: the script's buttons at a netplay frame (in M1_NET mode M1_PADS counts those) */
@@ -150,21 +188,38 @@ static u32 controller(u32 cmd, u32 port)
 		return MDRS_STATUS;
 	case MDC_GET_CONDITION:
 	{
-		/* script and live window input; in netplay the synchronised inputs of both players */
+		/* script, live window input and the external feed; in netplay the synchronised inputs of both players */
 		u32 vmu_autostart(void);
 		u32 video_buttons_b(void);
+		const struct pad_feed *feed = feed_map();
+		const u32 fb[2] = { feed ? feed->btn[0] : 0, feed ? feed->btn[1] : 0 };
 		const u32 pressed = m1_net_active ? net_pads[port & 1]
-			: port ? video_buttons_b() : pressed_now() | video_buttons() | vmu_autostart();
+			: port ? (video_buttons_b() | fb[1])
+			: (pressed_now() | video_buttons()) | fb[0] | vmu_autostart();
 		if (port == 0)
 			conditions++;
+		static u32 lbtn[2];	/* the last feed change logged, like a scripted step */
+		static s8 lax[2], lay[2];
+		if (port == 0 && feed && (feed->btn[0] != lbtn[0] || feed->btn[1] != lbtn[1] || feed->ax[0] != lax[0] ||
+					feed->ay[0] != lay[0] || feed->ax[1] != lax[1] || feed->ay[1] != lay[1]))
+		{
+			u64 render_count(void);
+			lbtn[0] = feed->btn[0]; lbtn[1] = feed->btn[1];
+			lax[0] = feed->ax[0]; lax[1] = feed->ax[1]; lay[0] = feed->ay[0]; lay[1] = feed->ay[1];
+			printf("maple: feed buttons %03x (a) / %03x (b), stick %+d,%+d / %+d,%+d at poll %llu (render %llu, mode %u)\n",
+					lbtn[0], lbtn[1], lax[0], lay[0], lax[1], lay[1],
+					(unsigned long long)conditions, (unsigned long long)render_count(), rd32(0x8c24a584));
+		}
 		w32(MFID_INPUT);
 		/* buttons active low; C, D, Z and the second D-pad absent. The triggers travel in two of
 		   those absent bits (0x1000 L, 0x2000 R), so netplay's 16-bit inputs carry them */
 		w16((u16)(~pressed | 0xf901));
 		w8(pressed & 0x2000 ? 0xff : 0);	/* right trigger */
 		w8(pressed & 0x1000 ? 0xff : 0);	/* left trigger */
-		w8(0x80);	/* analog X */
-		w8(0x80);	/* analog Y */
+		const int ax = (feed ? feed->ax[port & 1] : 0) + 0x80;
+		const int ay = (feed ? feed->ay[port & 1] : 0) + 0x80;
+		w8(ax < 1 ? 1 : ax > 255 ? 255 : ax);	/* analog X and Y: centered 0x80, the feed's offsets added */
+		w8(ay < 1 ? 1 : ay > 255 ? 255 : ay);
 		w8(0x80);
 		w8(0x80);
 		return MDRS_DATA;

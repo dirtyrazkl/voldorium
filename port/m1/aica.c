@@ -75,6 +75,10 @@ typedef struct
 	s32 f_prev1, f_prev2, f_fract;	/* low-pass filter history */
 } Chan;
 static Chan ch[64];
+/* M1_AICAREC=START[:SECS]: record the stereo AICA output from output sample START into m1_aica.wav */
+static long long rec_start = -2, rec_secs = 20;
+static unsigned long long rec_n = 0, rec_target;
+static FILE *wavf;
 
 typedef struct
 {
@@ -1037,28 +1041,71 @@ static void sample(void)
 	clk.samples++;
 	aica_stat[65] += 1;
 	{
-		/* M1_AICADUMP=n: list the playing channels at output sample n */
-		static long long want = -2;
-		if (want == -2)
-			want = getenv("M1_AICADUMP") ? atoll(getenv("M1_AICADUMP")) : -1;
-		if ((long long)clk.samples == want)
+		/* M1_AICADUMP=n or n,n,...: list the playing channels at each listed output sample */
+		static long long wanted[512];
+		static int nwanted = -1;
+		if (nwanted < 0)
+		{
+			nwanted = 0;
+			const char *e = getenv("M1_AICADUMP");
+			while (e && *e && nwanted < 512)
+			{
+				char *end;
+				long long v = strtol(e, &end, 10);
+				if (end == e || v < 0)
+					break;
+				wanted[nwanted++] = v;
+				e = end;
+				while (*e == ',' || *e == ' ')
+					e++;
+			}
+		}
+		int hit = 0;
+		for (int k = 0; k < nwanted; k++)
+			if ((long long)clk.samples == wanted[k])
+				hit = 1;
+		if (hit)
 			for (int c = 0; c < 64; c++)
 				if (ch[c].on)
 				{
 					const u32 r0 = creg(c, 0);
-					printf("ch%02d r28 %04x flv %04x %04x %04x %04x %04x feg %04x %04x kyonb %u fmt %u loop %u sa %06x lsa %04x lea %04x pos %04x oct %2d fns %03x eg %u/%03x ar %u d1 %u d2 %u rr %u dl %u krs %u tl %02x disdl %x dipan %02x imxl %x isel %x\n",
-						   c, creg(c, 0x28), creg(c, 0x2c), creg(c, 0x30), creg(c, 0x34), creg(c, 0x38), creg(c, 0x3c), creg(c, 0x40), creg(c, 0x44), (r0 >> 14) & 1, (r0 >> 7) & 3, (r0 >> 9) & 1, ((r0 & 0x7f) << 16) | creg(c, 4), creg(c, 8), creg(c, 0xc), ch[c].pos,
+					printf("ch%02d kyonb=%u fmt=%u loop=%u sa=%06x lsa=%04x lea=%04x pos=%04x oct=%2d fns=%03x eg=%u/%03x ar=%2u d1=%2u d2=%2u rr=%2u dl=%2u krs=%2u tl=%02x disdl=%x dipan=%02x imxl=%x isel=%x\n",
+						   c, (r0 >> 14) & 1, (r0 >> 7) & 3,
+						   (r0 >> 9) & 1, ((r0 & 0x7f) << 16) | creg(c, 4),
+						   creg(c, 8), creg(c, 0xc), ch[c].pos,
 						   (int)(((creg(c, 0x18) >> 11) & 15) ^ 8) - 8, creg(c, 0x18) & 0x3ff, ch[c].eg_state, (u32)(ch[c].eg >> 16),
 						   creg(c, 0x10) & 31, (creg(c, 0x10) >> 6) & 31, (creg(c, 0x10) >> 11) & 31, creg(c, 0x14) & 31,
 						   (creg(c, 0x14) >> 5) & 31, (creg(c, 0x14) >> 10) & 15, creg(c, 0x28) >> 8, (creg(c, 0x24) >> 8) & 15,
 						   creg(c, 0x24) & 31, (creg(c, 0x20) >> 4) & 15, creg(c, 0x20) & 15);
 				}
 	}
+	{
+		if (rec_start == -2)
+		{
+			const char *e = getenv("M1_AICAREC");
+			rec_start = e ? atoll(e) : -1;
+			const char *c = e ? strchr(e, ':') : NULL;
+			if (c) rec_secs = atoi(c + 1);
+		}
+		if (!wavf && rec_start >= 0 && rec_secs > 0 && (long long)clk.samples == rec_start)
+		{
+			wavf = fopen("m1_aica.wav", "wb");
+			if (wavf)
+			{
+				unsigned char h[44] = { 'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+							 0x10, 0, 0, 0, 1, 0, 2, 0, 0x44, 0xac, 0, 0, 0x88, 0x58, 1, 0, 4, 0, 0x10, 0,
+							 'd', 'a', 't', 'a', 0, 0, 0, 0 };
+				fwrite(h, 1, 44, wavf);
+				rec_target = rec_secs * 44100ULL;
+			}
+		}
+	}
 	if (m1_resim)
 		return;	/* re-simulated netplay frames are not heard again */
 	const s32 sl = (s32)l, sr = (s32)r;
 	block[2 * nblock] = (s16)(sl > 32767 ? 32767 : sl < -32768 ? -32768 : sl);
 	block[2 * nblock + 1] = (s16)(sr > 32767 ? 32767 : sr < -32768 ? -32768 : sr);
+	if (wavf && rec_n < rec_target) { s16 v[2] = { sl, sr }; fwrite(v, sizeof v, 1, wavf); rec_n++; }
 	if (++nblock == 512)
 		flush_block();
 }
@@ -1118,6 +1165,19 @@ void aica_report(FILE *f)
 			if (aica_stat[c] > 0)
 				fprintf(f, " %s%d %.0f", c < 64 ? "ch" : "dsp", c < 64 ? c : 0, sqrt(aica_stat[c] / aica_stat[65]));
 		fprintf(f, "%c", 10);
+	}
+	if (wavf)	/* finish m1_aica.wav */
+	{
+		fclose(wavf);
+		FILE *p = fopen("m1_aica.wav", "r+b");
+		if (p)
+		{
+			u32 sz = rec_n * 4;
+			fseek(p, 4L, SEEK_SET); { u32 t = sz + 36; fwrite(&t, 4, 1, p); }
+			fseek(p, 40L, SEEK_SET); fwrite(&sz, 4, 1, p);
+			fclose(p);
+		}
+		fprintf(f, "AICA: recorded %llu samples of m1_aica.wav\n", rec_n);
 	}
 	if (getenv("M1_DUMP"))
 	{

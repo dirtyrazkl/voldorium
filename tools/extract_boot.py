@@ -13,8 +13,8 @@ import os
 import sys
 
 SUPPORTED = {
-    '1ST_READ.BIN': '967ca1fe2e8c7df57a5de1e83d939bed483cc6c9',
-    'IP.BIN': '38b8ef1fc65f53ccf154038d16e26a99ecc65875',
+    '1ST_READ.BIN': 'b3fb9dc3f0a366c528ab8b7526bdf6d84749bf1a',
+    'IP.BIN': '2b93a7cc56b0613e2381b2d52a47e793a6bdf1b1',
 }
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), 'extracted')

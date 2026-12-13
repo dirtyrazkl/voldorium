@@ -394,18 +394,29 @@ def step_host_linux(zig):
     obj = os.path.join(OUT, 'obj')
     os.makedirs(obj, exist_ok=True)
     gg = os.path.join(SC, 'third_party', 'ggpo', 'src')
-    # only the SDL2 and OpenGL headers from the system: its libc headers are newer than the baseline
+    # only the SDL2 and OpenGL headers from the system: its libc headers are newer than the baseline;
+    # toolchain/linux-deps/include stands in when no dev packages are installed here
     inc = os.path.join(OUT, 'sysinc')
+    deps_inc = os.path.join(SC, 'toolchain', 'linux-deps', 'include')
     os.makedirs(inc, exist_ok=True)
-    for d in ('SDL2', 'GL', 'KHR'):   # each file, also from the multiarch folder (Debian, Ubuntu)
-        for src in (os.path.join('/usr/include', d), os.path.join('/usr/include/x86_64-linux-gnu', d)):
+    for d in ('SDL2', 'GL', 'KHR'):   # each file, also from the multiarch folder (Debian, Ubuntu), bundled
+        for src in (os.path.join('/usr/include', d), os.path.join('/usr/include/x86_64-linux-gnu', d), os.path.join(deps_inc, d)):
             if os.path.isdir(src):
                 os.makedirs(os.path.join(inc, d), exist_ok=True)
                 for f in os.listdir(src):
                     if not os.path.lexists(os.path.join(inc, d, f)):
                         os.symlink(os.path.join(src, f), os.path.join(inc, d, f))
     sdl_cflags = ['-I', inc, '-I', os.path.join(inc, 'SDL2'), '-D_REENTRANT']
-    sdl_libdir = [x[2:] for x in run(['sdl2-config', '--libs']).split() if x.startswith('-L')] or ['/usr/lib/x86_64-linux-gnu']
+    try:
+        p = subprocess.run(['sdl2-config', '--libs'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sdl_libdir = [x[2:] for x in p.stdout.split() if x.startswith('-L')] if p.returncode == 0 else []
+    except OSError:
+        sdl_libdir = []
+    if not sdl_libdir:
+        sdl_libdir = ['/usr/lib/x86_64-linux-gnu']
+    deps_lib = os.path.join(SC, 'toolchain', 'linux-deps', 'lib')
+    if os.path.isdir(deps_lib):   # bundled libs when the system has no dev packages installed here
+        sdl_libdir.append(deps_lib)
     cc, cxx = zig_cc(zig), zig_cc(zig, True)
     bid = build_id()
     jobs = []
@@ -444,7 +455,18 @@ BUILDER = ['tools/build.py', 'tools/extract_boot.py', 'port/functions.json'] + (
 EOL = '\n' if LINUX else '\r\n'   # the player's text files
 
 
-def step_release(rel):
+def inject_feed(zig, dest):
+    """the feed tool: tools/vold_inject.c writes /dev/shm/vold-pad for maple's driver; built once
+    into OUT and copied into whatever folder gets it (player or release)"""
+    say('  building the feed tool (tools/vold_inject.c)')
+    exe = os.path.join(OUT, 'vold-inject')
+    src = os.path.join(SC, 'tools', 'vold_inject.c')
+    if newer(exe, [src]):
+        run(zig_cc(zig) + ['-O2', '-o', exe, src])
+    shutil.copy2(exe, dest)
+
+
+def step_release(rel, zig=None):
     say('Assembling the release folder %s' % rel)
     if os.path.exists(rel):
         fail('%s already exists: give a new folder' % rel)
@@ -468,6 +490,8 @@ def step_release(rel):
     open(os.path.join(b, first), 'w', encoding='utf-8', newline=EOL).write(text)
     if LINUX:
         os.chmod(os.path.join(b, first), 0o755)
+        if zig:
+            inject_feed(zig, rel)
     # the check: no translated function in the executables, no piece of the game's executable anywhere
     boot = os.path.join(SC, 'extracted', '1ST_READ.BIN')
     img = open(boot, 'rb').read() if os.path.exists(boot) else b''
@@ -482,7 +506,7 @@ def step_release(rel):
         (sum(len(f) for _, _, f in os.walk(rel)), len(samples)))
 
 
-def step_player(player, gdi):
+def step_player(player, gdi, zig=None):
     say('[5/5] Assembling the player folder %s' % player)
     os.makedirs(os.path.join(player, 'art16x9'), exist_ok=True)
     for f in ('voldorium', 'sc_game.so', 'biosfont.bin') if LINUX else ('Voldorium.exe', 'm1.exe', 'sc_game.dll', 'SDL2.dll', 'biosfont.bin'):
@@ -495,6 +519,8 @@ def step_player(player, gdi):
     refs = os.path.join(PORT, 'art16x9', 'refs.txt')   # made from your own dump, not in git
     if os.path.exists(refs):
         shutil.copy2(refs, os.path.join(player, 'art16x9'))
+    if LINUX and zig:
+        inject_feed(zig, player)   # the feed tool joins the player folder
     old = os.path.join(player, 'Soulcalibur.exe')   # before the rename
     if os.path.exists(old):
         os.remove(old)
@@ -533,7 +559,7 @@ def main():
     if sys.platform != 'win32' and not LINUX:
         fail('this builds the Windows and Linux versions; run it on one of them')
     t = time.time()
-    llvm, sdl, fsca_dir, font = (None,) * 4 if a.only in ('player', 'release') else tool_dirs(a.download, a.only != 'module')
+    llvm, sdl, fsca_dir, font = tool_dirs(a.download, a.only != 'module')
     if a.only == 'module':   # the first run of a released Voldorium (m1/module.c): the game from the player's disc
         if not a.module_dir:
             fail('--only module needs --module-dir')
@@ -544,7 +570,7 @@ def main():
     elif a.only == 'release':
         if not a.release_dir:
             fail('--only release needs --release-dir')
-        step_release(os.path.abspath(a.release_dir))
+        step_release(os.path.abspath(a.release_dir), llvm)
     elif a.only == 'ggpo':
         if LINUX:
             fail('on Linux GGPO is built with the executable (--only host)')
@@ -554,14 +580,14 @@ def main():
     elif a.only == 'game':
         step_game(llvm, sdl, fsca_dir, font)
     elif a.only == 'player':
-        step_player(os.path.abspath(a.player_dir), a.gdi)
+        step_player(os.path.abspath(a.player_dir), a.gdi, llvm)
     else:
         step_extract(a.gdi)
         step_translate()
         if not LINUX:
             step_ggpo(llvm)
         step_game(llvm, sdl, fsca_dir, font)
-        step_player(os.path.abspath(a.player_dir), a.gdi)
+        step_player(os.path.abspath(a.player_dir), a.gdi, llvm)
         say('\nDone in %d min %d s. Voldorium is in %s' % ((time.time() - t) // 60, (time.time() - t) % 60, os.path.abspath(a.player_dir)))
 
 
