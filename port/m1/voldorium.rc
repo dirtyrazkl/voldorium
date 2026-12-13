@@ -14,8 +14,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Voldorium"
       VALUE "ProductName", "Voldorium"
-      VALUE "FileVersion", "1.2.5"
-      VALUE "ProductVersion", "1.2.5"
+      VALUE "FileVersion", "1.2.6"
+      VALUE "ProductVersion", "1.2.6"
       VALUE "OriginalFilename", "Voldorium.exe"
     END
   END

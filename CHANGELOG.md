@@ -2,6 +2,19 @@
 
 All builds need your own legal disc dump of SoulCalibur (USA, T-1401N, V1.000); see the README.
 
+## 1.2.6 (2026-12-13)
+
+### Added
+- **OpenXR**: with an OpenXR runtime installed (SteamVR, Monado), the game can present through the
+  runtime instead of a plain window; enable it with `M1_XR=1` in the environment. Windows and
+  Linux, same backend on both.
+
+### Fixed
+- **The native build on Linux**: the OpenXR backend only compiled on Windows (its GL includes were
+  Win32-guarded, and the Xlib branch borrowed the Win32 binding type). It now compiles on Linux with
+  its own X11/GLX declarations and binds through `XrGraphicsBindingOpenGLXlibKHR`, so a release can
+  be built there again.
+
 ## 1.2.5 (2026-12-11)
 
 ### Fixed
