@@ -43,6 +43,8 @@ static struct
 	u16 clip_rect[4];	/* last user tile clip */
 	int via_sq;			/* the current global parameter came by store queue */
 	u8 cls;
+	u8 stage;
+	u32 owner;
 	u16 grp;
 	u32 caller;
 } st = { .list = -1, .vsize = 32 };
@@ -167,6 +169,8 @@ static void begin_strip(int sprite)
 	p->clip = (st.pcw >> 16) & 3;
 	p->via_sq = (u8)st.via_sq;
 	p->cls = st.cls;
+	p->stage = st.stage;
+	p->owner = st.owner;
 	p->grp = st.grp;
 	p->shadow = (u8)((st.pcw >> 7) & 1);
 	p->caller = st.caller;
@@ -184,6 +188,8 @@ static TaVert *new_vertex(void)
 
 int ta_via_sq;
 u8 ta_cur_class;
+u8 ta_cur_stage;
+u32 ta_cur_owner;
 u16 ta_cur_group;
 u32 m1_current_function(void);
 
@@ -192,6 +198,8 @@ u32 m1_current_function(void);
 u32 sh4_tag_lo = 0xd00000, sh4_tag_len = 0x200000;
 static u8 slot_class[0x200000 / 32];
 static u16 slot_group[0x200000 / 32];
+static u8 slot_stage[0x200000 / 32];
+static u32 slot_owner[0x200000 / 32];
 u64 tag_writes, tag_writes_2d, tag_page_2d[256];
 void sh4_tag_write(u32 off)
 {
@@ -200,6 +208,8 @@ void sh4_tag_write(u32 off)
 	{
 		slot_class[slot] = m1_2d_class;
 		slot_group[slot] = m1_2d_group;
+		slot_stage[slot] = m1_stage_draw;
+		slot_owner[slot] = m1_draw_owner;
 	}
 	tag_writes++;
 	if (m1_2d_class)
@@ -219,6 +229,16 @@ u8 ta_class_at(u32 a)
 	const u32 off = (a & 0xffffff) - sh4_tag_lo;
 	return off < sh4_tag_len ? slot_class[off >> 5] : 0;
 }
+u32 ta_owner_at(u32 a)
+{
+	const u32 off = (a & 0xffffff) - sh4_tag_lo;
+	return off < sh4_tag_len ? slot_owner[off >> 5] : 0;
+}
+u8 ta_stage_at(u32 a)
+{
+	const u32 off = (a & 0xffffff) - sh4_tag_lo;
+	return off < sh4_tag_len ? slot_stage[off >> 5] : 0;
+}
 u16 ta_group_at(u32 a)
 {
 	const u32 off = (a & 0xffffff) - sh4_tag_lo;
@@ -230,6 +250,8 @@ static void global_param(const u8 *p, u32 type)
 	const u32 pcw = word(p, 0);
 	st.via_sq = ta_via_sq;
 	st.cls = ta_cur_class;
+	st.stage = ta_cur_stage;
+	st.owner = ta_cur_owner;
 	st.grp = ta_cur_group;
 	st.caller = ta_via_sq ? m1_current_function() : 0;
 	if (st.list < 0)

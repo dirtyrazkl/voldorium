@@ -580,7 +580,8 @@ void netplay_hook(SH4 *c)
 		static int stage = -2;
 		if (stage == -2)
 			stage = getenv("M1_TEST_STAGE") ? atoi(getenv("M1_TEST_STAGE")) : -1;
-		if (stage >= 0 && rd32(0x8c24a584) == 15)
+		const u32 gm = rd32(0x8c24a584);
+		if (stage >= 0 && (gm == 15 || gm == 16 || gm == 17))	/* + the VS screen: arcade picks its stage there */
 		{
 			wr32(0x8c25b8bcu, (u32)stage);
 			wr32(0x8c25b8c0u, (u32)stage);

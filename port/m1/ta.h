@@ -16,6 +16,8 @@ typedef struct
 	u8 via_sq;				/* global parameter arrived by store queue (immediate 2D primitives) */
 	u32 caller;				/* innermost game function when it arrived (store queue only) */
 	u8 cls;					/* 2D class of the code that drew it (M1_2D_*), 0 = 3D */
+	u8 stage;				/* drawn by the stage renderer (VR MR hides it) */
+	u32 owner;				/* render_scene's child that drew it (m1_draw_owner) */
 	u16 grp;				/* 2D group (m1_2d_group) of the code that drew it */
 	u8 shadow;				/* PCW bit 7: affected by modifier volumes (cheap shadow) */
 	u16 clip_rect[4];		/* x0, y0, x1, y1 in pixels (from 32-pixel tiles) */
@@ -34,6 +36,10 @@ typedef struct
 } TaCtx;
 
 void ta_input(const u8 *data, u32 len);
+extern u8 ta_cur_stage;		/* hw.c: the stage tag of the TA input being fed */
+u8 ta_stage_at(u32 a);
+u32 ta_owner_at(u32 a);
+extern u32 ta_cur_owner;
 extern int ta_via_sq;		/* set by hw.c around store-queue TA input */
 extern u8 ta_cur_class;		/* 2D class of the parameter being input (hw.c sets it) */
 extern u16 ta_cur_group;	/* and its 2D group */

@@ -294,4 +294,10 @@ void sh4_hook(SH4 *c, u32 addr)
 		loop_top(c);
 		netplay_hook(c);
 	}
+	else if (addr == 0x8c03be60u || addr == 0x8c03bf64u || addr == 0x8c03c638u)
+	{
+		extern int m1_vr_nocull(void);
+		if (m1_vr_nocull())
+			c->T = 0;	/* VR: draw the piece (m1.c) */
+	}
 }

@@ -500,6 +500,8 @@ static void copy_to_pvr(u32 dest, u32 src, u32 len)
 				unit[k] = rd8(src + i + k);
 			ta_cur_class = ta_class_at(src + i);
 			ta_cur_group = ta_group_at(src + i);
+			ta_cur_stage = ta_stage_at(src + i);
+			ta_cur_owner = ta_owner_at(src + i);
 			ta_input(unit, 32);
 		}
 	}
@@ -791,6 +793,8 @@ void sh4_pref(SH4 *c, u32 a)
 			ta_via_sq = 1;
 			ta_cur_class = m1_2d_class;
 			ta_cur_group = m1_2d_group;
+			ta_cur_stage = m1_stage_draw;
+			ta_cur_owner = m1_draw_owner;
 			ta_input(src, 32);	/* tile accelerator polygon stream */
 			ta_via_sq = 0;
 		}

@@ -708,6 +708,9 @@ static u32 wav_bytes;
 static s16 block[2 * 1024];	/* 512-sample blocks (11.6 ms) */
 static int nblock;
 static u64 dropped, underruns;
+static int cushion = 2048;	/* samples queued before playback (re)starts */
+u64 aica_underruns(void) { return underruns; }	/* xr.c timing log */
+u64 aica_dropped(void) { return dropped; }
 
 static void wav_header(void)
 {
@@ -753,9 +756,15 @@ static void output_init(void)
 	want.freq = 44100;
 	want.format = AUDIO_S16SYS;
 	want.channels = 2;
-	want.samples = 512;
+	/* VR: the sound is streamed to the headset (WiVRn's sink), which handles small pieces badly
+	   (choppy): bigger device buffer and queue cushion there. M1_AUDIO_SAMPLES / M1_AUDIO_CUSHION
+	   (samples) override */
+	const int vr = getenv("M1_XR") != 0;
+	want.samples = getenv("M1_AUDIO_SAMPLES") ? atoi(getenv("M1_AUDIO_SAMPLES")) : vr ? 2048 : 512;
+	cushion = getenv("M1_AUDIO_CUSHION") ? atoi(getenv("M1_AUDIO_CUSHION")) : vr ? 4410 : 2048;
 	dev = SDL_OpenAudioDevice(0, 0, &want, &have, 0);
-	printf("AICA: audio %s\n", dev ? "on" : SDL_GetError());
+	printf("AICA: audio %s (%s, %d Hz, buffer %d samples, cushion %d)\n", dev ? "on" : SDL_GetError(),
+		   SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "?", have.freq, have.samples, cushion);
 }
 
 static void flush_block(void)
@@ -782,11 +791,11 @@ static void flush_block(void)
 			SDL_PauseAudioDevice(dev, 1);	/* refill the cushion before playing on */
 			playing = 0;
 		}
-		if (queued < 44100 * 4 / 10)
+		if (queued < (Uint32)(cushion + 44100 / 10) * 4)
 			SDL_QueueAudio(dev, block, (Uint32)nblock * 4);
 		else
 			dropped += (u64)nblock;
-		if (!playing && SDL_GetQueuedAudioSize(dev) >= 2048 * 4)	/* 46 ms cushion */
+		if (!playing && SDL_GetQueuedAudioSize(dev) >= (Uint32)cushion * 4)	/* 46 ms cushion (VR 100 ms) */
 		{
 			SDL_PauseAudioDevice(dev, 0);
 			playing = 1;

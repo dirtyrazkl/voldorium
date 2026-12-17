@@ -60,7 +60,7 @@ void online_menu(SH4 *c, void (*f)(SH4 *));
 #define POOL_N 6
 #define ID_BACK 21			/* TO MAIN MENU */
 /* values of the lobby's action entries (the game's own go up to 0x13) */
-enum { V_PEER = 0x40, V_CANCEL = 0x48, V_ACCEPT, V_DECLINE, V_STATUS, V_L_UPDATE, V_G_DISPLAY = 0x50, V_G_RES, V_G_AA, V_G_VSYNC, V_G_LOADING, V_G_HUD, V_G_BG, V_G_TEXT, V_G_VOLUME, V_G_MORE, V_G_UPDATE, V_G_FIRST, V_G_PORTRAITS };	/* V_STATUS: a status line (selecting it does nothing; a disabled line would show "Not available in this version.") */
+enum { V_PEER = 0x40, V_CANCEL = 0x48, V_ACCEPT, V_DECLINE, V_STATUS, V_L_UPDATE, V_G_DISPLAY = 0x50, V_G_RES, V_G_AA, V_G_VSYNC, V_G_LOADING, V_G_HUD, V_G_BG, V_G_TEXT, V_G_VOLUME, V_G_MORE, V_G_UPDATE, V_G_FIRST, V_G_PORTRAITS, V_G_XRVIEW, V_G_XRSHADOW };	/* V_STATUS: a status line (selecting it does nothing; a disabled line would show "Not available in this version.") */
 
 static void put32(u32 a, u32 v) { memcpy(&sh4_ram[a & 0xffffff], &v, 4); }
 static void put16(u32 a, u16 v) { memcpy(&sh4_ram[a & 0xffffff], &v, 2); }
@@ -1015,6 +1015,14 @@ void video_resolution_help(char *buf, size_t n);
 int video_is_fullscreen(void);
 int video_msaa(void);
 void video_toggle_fullscreen(void);
+int xr_view_mode(void);	/* xr.c: 0 flat, 1 3D, 2 MR, 3 ROOM */
+void xr_view_next(void);
+extern int xr3d_shadows;	/* render.c: VR shadows (modifier volumes in the eyes) */
+int xr3d_shadows_on(void);
+int xr_eye_msaa(void);
+void xr_eye_msaa_next(void);
+void config_set(const char *section, const char *key, const char *value);
+void config_save(void);
 void video_next_resolution(void);
 void video_next_msaa(void);
 int video_vsync(void);
@@ -1062,6 +1070,13 @@ static void build_graphics(u32 cur)
 	}
 	else
 	{
+	if (getenv("M1_XR"))
+	{
+		/* in the headset the window does not matter: the VR view in its place */
+		static const char *const xv[4] = { "VR FLAT SCREEN", "VR 3D", "VR MR", "VR ROOM" };
+		line(xv[xr_view_mode()], "Headset: flat screen, 3D arena, arena in your room, or life-size fighters in your room.", V_G_XRVIEW, 1);
+	}
+	else
 	line(video_is_fullscreen() ? "FULL SCREEN" : "WINDOW", "Display: full screen or a window. Select to switch.", V_G_DISPLAY, 1);
 	video_resolution_label(l, sizeof(l));
 	char rh[96];
@@ -1069,7 +1084,17 @@ static void build_graphics(u32 cur)
 	line(l, rh, V_G_RES, 1);
 	const int aa = video_msaa();
 	snprintf(l, sizeof(l), "ANTI-ALIASING %s", aa == 2 ? "2X" : aa == 4 ? "4X" : aa == 8 ? "8X" : "OFF");
+	if (getenv("M1_XR"))	/* in the headset: the eyes' anti-aliasing */
+	{
+		const int xa = xr_eye_msaa();
+		snprintf(l, sizeof(l), "VR ANTI-ALIASING %s", xa == 2 ? "2X" : xa == 4 ? "4X" : xa == 8 ? "8X" : "OFF");
+		line(l, "Smooths edges in the headset. Off: faster.", V_G_AA, 1);
+	}
+	else
 	line(l, "Smooths jagged edges. Select to change it.", V_G_AA, 1);
+	if (getenv("M1_XR"))	/* the headset sets the pace (no vsync choice): the VR shadows instead */
+		line(xr3d_shadows_on() ? "VR SHADOWS ON" : "VR SHADOWS OFF", "Fighters' shadows in the headset. Off: faster.", V_G_XRSHADOW, 1);
+	else
 	line(video_vsync() ? "VSYNC ON" : "VSYNC OFF", "On: no tearing. Off: lowest input delay.", V_G_VSYNC, 1);
 	static const char *const hud[3] = { "HUD EDGES", "HUD MIDDLE", "HUD 4:3" };
 	line(hud[video_hud()], "Fight HUD: at the edges, halfway, or as in 4:3."	/* no wider than the others: text reaching the screen's sides reads as a 4:3 picture (render.c) */, V_G_HUD, 1);
@@ -1090,8 +1115,15 @@ static void graphics_choose(int v)
 {
 	if (v == V_G_DISPLAY)
 		video_toggle_fullscreen();
+	else if (v == V_G_XRVIEW)
+		xr_view_next();
+	else if (v == V_G_XRSHADOW)
+		xr3d_shadows = !xr3d_shadows_on(), printf("xr3d: shadows %s\n", xr3d_shadows ? "on" : "off"),
+		config_set("vr", "shadows", xr3d_shadows ? "1" : "0"), config_save();
 	else if (v == V_G_RES)
 		video_next_resolution();
+	else if (v == V_G_AA && getenv("M1_XR"))
+		xr_eye_msaa_next();
 	else if (v == V_G_AA)
 		video_next_msaa();
 	else if (v == V_G_VSYNC)
@@ -1418,7 +1450,7 @@ void online_menu(SH4 *c, void (*f)(SH4 *))
 		c->r[0] = 0x12;
 		lobby_choose((int)v);
 	}
-	else if (slot_kind == SLOT_GRAPHICS && v >= V_G_DISPLAY && v <= V_G_PORTRAITS)
+	else if (slot_kind == SLOT_GRAPHICS && v >= V_G_DISPLAY && v <= V_G_XRSHADOW)
 	{
 		put32(cur + 0x28, 0);
 		c->r[0] = 0x12;

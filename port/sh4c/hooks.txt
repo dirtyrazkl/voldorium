@@ -1,2 +1,7 @@
 # sh4_hook points (see SETJMP_FUNCS / HOOKS in sh4c.py)
 8c03144e  # top of main loop: save / load / rollback point (docs/phase4-ggpo-state.md)
+# VR (m1.c m1_vr_nocull): the scenery drawers' "skip this piece" branches; the hook runs after the
+# test and before the branch and clears T, so every piece is drawn (the headset looks everywhere)
+8c03be60  # 0x8C03BD7E: piece behind the camera's plane (fipr) -> skip
+8c03bf64  # 0x8C03BE92: the same
+8c03c638  # 0x8C03C540: piece beyond a distance -> skip

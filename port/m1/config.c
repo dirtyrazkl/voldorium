@@ -172,6 +172,9 @@ static const char *const ini_notes[][3] = {
 	{ "video", "hud", "fight HUD: 4:3 (as in the original), middle (halfway out) or edges (screen sides)" },
 	{ "video", "text", "menu and HUD text: smooth (upscaled) or sharp (the original pixels)" },
 	{ "video", "vsync", "1 on (no tearing), 0 off (lowest input delay)" },
+	{ "vr", "view", "headset view: flat, 3d, mr or room (launch_vr.sh without a mode word starts in it; GRAPHICS menu)" },
+	{ "vr", "msaa", "headset anti-aliasing: 0 (off), 2, 4 or 8" },
+	{ "vr", "shadows", "1: fighters' shadows in the headset, 0: off (faster)" },
 	{ "audio", "enabled", "0: no sound at all (the game starts without an audio device)" },
 	{ "audio", "volume", "sound volume in percent, 0 to 200" },
 	{ "keys", "", "keyboard: SDL key names (Up, Z, Return, Left Shift...). a b x y = the Dreamcast buttons, l r = triggers" },
@@ -201,7 +204,7 @@ void config_save(void)
 		return;
 	fprintf(f, "; Voldorium settings (README.txt has more). Most of them are also in the game: GRAPHICS\n"
 			   "; in the main menu. A line starting with ; is a note; changes here apply at the next start.\n");
-	static const char *order[] = { "game", "video", "audio", "keys", "pad", "net", "debug" };
+	static const char *order[] = { "game", "video", "vr", "audio", "keys", "pad", "net", "debug" };
 	for (unsigned s = 0; s < sizeof(order) / sizeof(order[0]); s++)
 	{
 		int any = 0;
@@ -472,7 +475,11 @@ int config_start(int argc, char **argv, const char **ranges)
 		/* development form */
 		snprintf(gdi_path, sizeof(gdi_path), "%s/disc/gdi/soulcalibur.gdi", argv[1]);
 		snprintf(ranges_path, sizeof(ranges_path), "%s/ggpo/savestate_ranges.tsv", argv[1]);
-		seconds = argc > 2 ? atoi(argv[2]) : 20;
+		seconds = argc > 2 ? atoi(argv[2]) : 0;
+	/* M1_SECONDS env var overrides the watchdog limit (0 = disabled) */
+	const char *m1s = getenv("M1_SECONDS");
+	if (m1s && *m1s)
+		seconds = atoi(m1s);
 	}
 	else
 	{

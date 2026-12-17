@@ -53,6 +53,8 @@ static void watch_report(FILE *f)
 static u32 recent[64][4];	/* last calls: target, PR, r4, r15 */
 
 u64 m1_calls(void) { return calls; }
+float m1_cam[16];	/* the last camera matrix passed to view_set_camera 0x8C03E9C0 */
+u64 m1_cam_seq;		/* how many times it was set */
 int m1_verbose = 1;
 u64 cyc_src[4];	/* virtual cycles by source: calls, hardware accesses, loops, other (M1_PERF) */
 u32 m1_current_function(void) { return depth > 0 && depth <= MAX_DEPTH ? call_stack[depth - 1] : 0; }
@@ -195,6 +197,64 @@ static void take_interrupt(SH4 *c, u32 intevt)
    wide mode a mesh with any vertex in front of the camera counts as visible. Output vertices
    are 16 bytes (x, y, 1/w, attribute); vertices behind the camera carry 1/w equal to the
    projector's sentinel, the third float of its constant pool at 0x8C03AA30. */
+/* VR (M1_XR or M1_XR3D_PREVIEW): the mesh projector writes (inf, inf, inf) for a vertex behind
+   the camera (transform Z <= 0), so the 3D view could not rebuild floor pieces that reach behind
+   the game camera. Its loop (decoded): v = XMTRX * (x, y, z, 1) from 16-byte input vertices
+   (r5), out (r4) = v.x / v.z + 320, v.y / v.z + 240, fr4 / v.z, attribute. Here each such vertex
+   is written with the same formulas instead: finite, with a NEGATIVE 1/w. The flat renderer
+   drops polygons with a negative 1/w exactly as it dropped the infinities (render.c vert_bad);
+   the 3D view rebuilds them behind the game camera. The mesh then counts as visible. */
+static int vr_behind_on(void)
+{
+	static int on = -1;
+	if (on < 0)
+		on = getenv("M1_XR") || getenv("M1_XR3D_PREVIEW") ? !(getenv("M1_XR_BEHIND") && !atoi(getenv("M1_XR_BEHIND"))) : 0;
+	return on;
+}
+/* VR: the scenery drawers' own culling (pieces behind the camera's plane, beyond a distance) is
+   switched off at the sh4c/hooks.txt points (state.c sh4_hook), so the headset can look anywhere.
+   M1_XR_NOCULL=0: the game's culling */
+int m1_vr_nocull(void)
+{
+	static int on = -1;
+	if (on < 0)
+		on = vr_behind_on() && !(getenv("M1_XR_NOCULL") && !atoi(getenv("M1_XR_NOCULL")));
+	return on;
+}
+static void vr_mesh_behind(SH4 *c, u32 out, u32 in, u32 n)
+{
+	if ((s32)n <= 0)
+		return;
+	const u32 sentinel = rd32(0x8c03aa38u);
+	const float *x = c->xf;
+	for (u32 i = 0; i < n; i++)
+	{
+		const u32 o = out + 16 * i;
+		if (rd32(o + 8) != sentinel)
+			continue;
+		float v[3];
+		for (int k = 0; k < 3; k++)
+		{
+			const u32 u = rd32(in + 16 * i + 4 * k);
+			memcpy(&v[k], &u, 4);
+		}
+		const double X = (double)x[0] * v[0] + (double)x[4] * v[1] + (double)x[8] * v[2] + x[12];
+		const double Y = (double)x[1] * v[0] + (double)x[5] * v[1] + (double)x[9] * v[2] + x[13];
+		double Z = (double)x[2] * v[0] + (double)x[6] * v[1] + (double)x[10] * v[2] + x[14];
+		const double W = c->fr[4];	/* the loop writes fr4 / Z as 1/w (fr4 is the caller's, untouched) */
+		if (Z > -1e-4)
+			Z = -1e-4;
+		const float r[3] = { (float)(X / Z + 320), (float)(Y / Z + 240), (float)(W / Z) };
+		for (int k = 0; k < 3; k++)
+		{
+			u32 u;
+			memcpy(&u, &r[k], 4);
+			wr32(o + 4 * k, u);
+		}
+	}
+	c->r[0] = n;
+}
+
 static void wide_mesh_visible(SH4 *c, u32 out, u32 n)
 {
 	if ((s32)n <= 0)
@@ -207,6 +267,8 @@ static void wide_mesh_visible(SH4 *c, u32 out, u32 n)
 }
 
 u8 m1_2d_class;
+u8 m1_stage_draw;
+u32 m1_draw_owner;
 u16 m1_2d_group;
 
 static u8 class_of(u32 a)
@@ -471,21 +533,78 @@ void sh4_call(SH4 *c, u32 a)
 	/* 2D class of what is being drawn (for widescreen): set by the outermost known 2D function
 	   on the call stack, restored on return. Each known 2D function also opens a new group
 	   (the innermost one wins), so a text string can be placed as a whole */
+	if (a == 0x8c03a9ccu || a == 0x8c040036u)
+	{
+		/* M1_STAGEDIAG=1: who calls the stage mesh projector / stage_model_draw (VR MR) */
+		static int on = -1;
+		static struct { u32 a, p1, p2; u64 n; } tab[64];
+		static u64 total;
+		if (on < 0)
+			on = getenv("M1_STAGEDIAG") != 0;
+		if (on)
+		{
+			const u32 p1 = depth >= 2 ? call_stack[depth - 2] : 0, p2 = depth >= 3 ? call_stack[depth - 3] : 0;
+			int k;
+			for (k = 0; k < 64 && tab[k].n && !(tab[k].a == a && tab[k].p1 == p1 && tab[k].p2 == p2); k++)
+				;
+			if (k < 64)
+				tab[k].a = a, tab[k].p1 = p1, tab[k].p2 = p2, tab[k].n++;
+			if (++total % 20000 == 0)
+			{
+				printf("stagediag after %llu calls:\n", (unsigned long long)total);
+				for (k = 0; k < 64 && tab[k].n; k++)
+					printf("  %08x <- %08x <- %08x  x%llu\n", tab[k].a, tab[k].p1, tab[k].p2, (unsigned long long)tab[k].n);
+			}
+		}
+	}
 	const u8 saved_class = m1_2d_class;
+	const u8 saved_stage = m1_stage_draw;
+	const u32 saved_owner = m1_draw_owner;
+	if (depth >= 2 && call_stack[depth - 2] == 0x8c03ed00u)
+		m1_draw_owner = a;	/* a direct child of render_scene */
+	if (!m1_stage_draw && (a == 0x8c03b4e0u || a == 0x8c03bb44u || a == 0x8c03bd7eu))
+		m1_stage_draw = a == 0x8c03b4e0u ? 1 : a == 0x8c03bb44u ? 2 : 3;	/* the stage mesh drawers (callers of the mesh projector 0x8C03A9CC, M1_STAGEDIAG) */
 	const u16 saved_group = m1_2d_group;
 	const u8 k = class_of(a);
 	if (k)
 		m1_2d_group++;
 	if (!m1_2d_class)
 		m1_2d_class = k;
-	const u32 out = c->r[4], n = c->r[6];
+	const u32 out = c->r[4], n = c->r[6], in5 = c->r[5];
+	if (a == 0x8c03bd7eu && getenv("M1_SLOTLOG"))
+	{	/* tests: the scenery drawer's 12 slots (model pointer, vertex count) */
+		static u64 nlog;
+		if (nlog++ % 120 == 0)
+		{
+			printf("slots %08x:", in5);
+			for (int i = 0; i < 12; i++)
+				printf(" %08x/%u", rd32(in5 + 32 * i), rd16(in5 + 32 * i + 8));
+			printf("\n");
+		}
+	}
 	if (a == 0x8c0f3d46u)
 		online_menu(c, f);	/* main menu: the Online Versus entry and lobby (online.c) */
 	else if (!costume_call(c, a, f))
 		f(c);
-	if (a == 0x8c03a9ccu && c->r[0] == 0)
+	if (a == 0x8c03a9ccu && vr_behind_on())
+		vr_mesh_behind(c, out, in5, n);
+	else if (a == 0x8c03a9ccu && c->r[0] == 0)
 		wide_mesh_visible(c, out, n);
+	if (a == 0x8c03e9c0u)
+	{
+		/* view_set_camera(&camera_matrix): the frame's camera, for VR world lock (render.c) */
+		extern float m1_cam[16];
+		extern u64 m1_cam_seq;
+		for (int i = 0; i < 16; i++)
+		{
+			const u32 u = rd32(out + 4 * i);
+			memcpy(&m1_cam[i], &u, 4);
+		}
+		m1_cam_seq++;
+	}
 	m1_2d_class = saved_class;
+	m1_stage_draw = saved_stage;
+	m1_draw_owner = saved_owner;
 	m1_2d_group = saved_group;
 	depth--;
 }
