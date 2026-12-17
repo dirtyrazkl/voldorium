@@ -13,7 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(_WIN32) || defined(__linux__)
+#if defined(M1_GLES)
+#include "glport.h"
+#elif defined(_WIN32) || defined(__linux__)
 #ifndef GL_GLEXT_PROTOTYPES
 #define GL_GLEXT_PROTOTYPES 1      /* mesa's headers keep the gl prototypes behind this guard */
 #endif

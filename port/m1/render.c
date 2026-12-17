@@ -110,9 +110,8 @@ static int gl_load(void)
 	return 1;
 }
 #else
-#define GL_GLEXT_PROTOTYPES
-#include <GL/gl.h>
-#include <GL/glext.h>
+#include <stdlib.h>
+#include "glport.h"
 static int gl_load(void) { return 1; }
 #endif
 #include <stdlib.h>
@@ -167,11 +166,13 @@ static u32 shots[64];
 static int nshots;
 
 static const char *vs_src =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"layout(location = 0) in vec3 pos;\n"
 	"layout(location = 1) in vec2 uv;\n"
-	"layout(location = 2) in vec4 col;\n"
-	"layout(location = 3) in vec4 ofs;\n"
+	"layout(location = 2) in vec4 col_in;\n"
+	"layout(location = 3) in vec4 ofs_in;\n"
+	"#define col (col_in" M1_COL_SWIZZLE ")\n"
+	"#define ofs (ofs_in" M1_COL_SWIZZLE ")\n"
 	"noperspective out vec3 v_uvw; noperspective out vec4 v_col; noperspective out vec4 v_ofs;\n"
 	"noperspective out float v_bad; // > 0 inside a triangle with a non-finite vertex\n"
 	"noperspective out float v_giw; // the game's 1/w (times the interpolation 1/w, as v_uvw)\n"
@@ -211,7 +212,7 @@ static const char *vs_src =
 	"}\n";
 
 static const char *fs_src =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"noperspective in vec3 v_uvw; noperspective in vec4 v_col; noperspective in vec4 v_ofs;\n"
 	"noperspective in float v_bad;\n"
 	"noperspective in float v_giw;\n"
@@ -385,11 +386,11 @@ static void frame_target(int w, int h)
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE. */
 static const char *fsr_vs =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"layout(location = 0) in vec2 p;\n"
 	"void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
 static const char *easu_fs =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"out vec4 o;\n"
 	"uniform sampler2D src; uniform vec2 origin, scale; uniform ivec2 isize;\n"
 	"vec3 T(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), isize - 1), 0).rgb; }\n"
@@ -446,7 +447,7 @@ static const char *easu_fs =
 	"  o = vec4(min(mx, max(mn, ac / aw)), 1.0);\n"
 	"}\n";
 static const char *rcas_fs =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"out vec4 o;\n"
 	"uniform sampler2D src; uniform vec2 origin; uniform ivec2 isize; uniform float sharp;\n"
 	"vec3 T(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), isize - 1), 0).rgb; }\n"
@@ -981,9 +982,15 @@ int video_enabled(void)
 #endif
 	if (sdl_rc != 0)
 		return video_fail("SDL");
+#if defined(M1_GLES)
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#else
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
 	SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 	SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);	/* modifier volumes (shadows) */
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
@@ -1055,8 +1062,8 @@ int video_enabled(void)
 	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(TaVert), (void *)0);
 	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(TaVert), (void *)12);
 	/* colours are ARGB words (TaVert): bytes B, G, R, A, so the BGRA layout gives the shader RGBA */
-	glVertexAttribPointer(2, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(TaVert), (void *)20);
-	glVertexAttribPointer(3, GL_BGRA, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(TaVert), (void *)24);
+	glVertexAttribPointer(2, M1_COL_SIZE, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(TaVert), (void *)20);
+	glVertexAttribPointer(3, M1_COL_SIZE, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(TaVert), (void *)24);
 	for (int i = 0; i < 4; i++)
 		glEnableVertexAttribArray(i);
 	auto_quality();	/* first start: HI-RES PICTURES and TEXT for this graphics card */
@@ -1177,7 +1184,7 @@ static int a4k_ready(void)
 	a4k_state = -1;	/* [video] portraits = 0 (M1_A4K=0) never calls it (video_portraits) */
 	const clock_t t0 = clock();
 	static const char *vs_src =
-		"#version 330 core\n"
+		M1_GLSL_VERSION
 		"layout(location = 0) in vec2 p;\n"
 		"out vec2 v_pos;\n"
 		"void main() { v_pos = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
@@ -1188,7 +1195,7 @@ static int a4k_ready(void)
 	for (int i = 0; i < A4K_PASSES; i++)
 	{
 		const A4kPass *ps = &a4k_passes[i];
-		int n = snprintf(src, sizeof(src), "#version 330 core\nin vec2 v_pos;\nout vec4 o_col;\n");
+		int n = snprintf(src, sizeof(src), M1_GLSL_VERSION "in vec2 v_pos;\nout vec4 o_col;\n");
 		for (int b = 0; b < ps->nbind; b++)
 		{
 			const char *t = ps->bind[b];
@@ -1210,7 +1217,7 @@ static int a4k_ready(void)
 	   it falls to nothing, the colour of the original texel (ORIG): blending by colour (dst *
 	   (1 - src colour), the menus' dark titles) must see the clear texels as they were */
 	static const char *out_src =
-		"#version 330 core\nin vec2 v_pos;\nout vec4 o_col;\nuniform sampler2D MAIN_raw, ALPHA_raw, ORIG_raw;\nuniform int has_alpha;\n"
+		M1_GLSL_VERSION "in vec2 v_pos;\nout vec4 o_col;\nuniform sampler2D MAIN_raw, ALPHA_raw, ORIG_raw;\nuniform int has_alpha;\n"
 		"void main() {\n"
 		"  vec3 c = clamp(texture(MAIN_raw, v_pos).rgb, 0.0, 1.0);\n"
 		"  if (has_alpha == 0) { o_col = vec4(c, 1.0); return; }\n"
@@ -1939,7 +1946,7 @@ static void player_screenshot(int w, int h)
 		return;
 	}
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px);
+	m1_read_rgb(0, 0, w, h, px);
 	for (int y = 0; y < h; y++)
 		memcpy(top + (size_t)y * w * 3, px + (size_t)(h - 1 - y) * w * 3, (size_t)w * 3);
 	const char *config_exe_dir(void);
@@ -1973,7 +1980,7 @@ static void screenshot(u64 n, int w, int h)
 	static u8 *px;
 	px = realloc(px, (size_t)w * h * 3);
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px);
+	m1_read_rgb(0, 0, w, h, px);
 	char name[64];
 	snprintf(name, sizeof(name), "shot_%llu.ppm", (unsigned long long)n);
 	FILE *f = fopen(name, "wb");
@@ -2715,12 +2722,12 @@ static GLuint blur_prog, blur_vao, blur_vbo, blur_fbo[2], blur_tex[2];
 static GLint u_b_src, u_b_dir, u_b_gain;
 
 static const char *blur_vs =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"layout(location = 0) in vec2 p;\n"
 	"out vec2 uv;\n"
 	"void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
 static const char *blur_fs =
-	"#version 330 core\n"
+	M1_GLSL_VERSION
 	"in vec2 uv; out vec4 o;\n"
 	"uniform sampler2D src; uniform vec2 dir; uniform float gain;\n"
 	"void main() {\n"
@@ -4126,7 +4133,7 @@ void video_record_vblank(void)
 	{
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo);
 		glPixelStorei(GL_PACK_ALIGNMENT, 1);
-		glReadPixels(0, 0, rec_w, rec_h, GL_RGB, GL_UNSIGNED_BYTE, rec_px);
+		m1_read_rgb(0, 0, rec_w, rec_h, rec_px);
 		glBindFramebuffer(GL_FRAMEBUFFER, frame_fbo);
 	}
 	fwrite(rec_px, 1, (size_t)rec_w * rec_h * 3, rec_pipe);
@@ -5805,7 +5812,7 @@ static void draw_label(Label *lb, const char *text, int rw, int rh, int right, f
 	if (!label_prog)
 	{
 		static const char *fs =
-			"#version 330 core\n"
+			M1_GLSL_VERSION
 			"in vec2 uv; out vec4 o;\n"
 			"uniform sampler2D src; uniform vec4 col;\n"
 			"void main() { o = vec4(col.rgb, col.a * texture(src, uv).r); }\n";
@@ -6187,7 +6194,7 @@ static void render_frame_draw(TaCtx *c)
 		{
 			u8 *px = malloc((size_t)rw * rh * 3);
 			glPixelStorei(GL_PACK_ALIGNMENT, 1);
-			glReadPixels(0, 0, rw, rh, GL_RGB, GL_UNSIGNED_BYTE, px);
+			m1_read_rgb(0, 0, rw, rh, px);
 			art_shot(px, rw, rh);
 			free(px);
 		}
@@ -6215,7 +6222,7 @@ static void render_frame_draw(TaCtx *c)
 			u8 *px = malloc((size_t)ww * wh * 3);
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 			glPixelStorei(GL_PACK_ALIGNMENT, 1);
-			glReadPixels(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, px);
+			m1_read_rgb(0, 0, ww, wh, px);
 			char name[64];
 			snprintf(name, sizeof(name), "win_%lld.ppm", at);
 			FILE *f = fopen(name, "wb");

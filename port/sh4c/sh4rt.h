@@ -178,7 +178,10 @@ static inline void sh4_macw(SH4 *c, int n, int m)
  * rounding/denormal mode: sh4_set_host_fpmode() mirrors Flycast's setHostRoundingMode (x64).
  */
 #include <math.h>
+#if defined(__aarch64__)
+#else
 #include <xmmintrin.h>
+#endif
 #define FPSCR_PR(c) (((c)->fpscr >> 19) & 1)
 #define FPSCR_SZ(c) (((c)->fpscr >> 20) & 1)
 #define FPSCR_FR(c) (((c)->fpscr >> 21) & 1)
@@ -213,7 +216,16 @@ static inline void sh4_set_host_fpmode(u32 fpscr)
 	u32 m = 0x1f80;
 	if ((fpscr & 3) == 1) m |= 3 << 13;		/* round to zero */
 	if ((fpscr >> 18) & 1) m |= 1 << 15;	/* flush denormals to zero */
+#if defined(__aarch64__)
+	/* ARM (Quest): FPCR. RMode bits 23:22 (00 nearest, 11 toward zero), FZ bit 24 (flush to zero) */
+	unsigned long long r = 0;
+	if ((fpscr & 3) == 1) r |= 3ull << 22;
+	if ((fpscr >> 18) & 1) r |= 1ull << 24;
+	(void)m;
+	__asm__ volatile("msr fpcr, %0" : : "r"(r));
+#else
 	_mm_setcsr(m);
+#endif
 }
 static inline void sh4_set_fpscr(SH4 *c, u32 v)
 {

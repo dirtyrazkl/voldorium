@@ -49,7 +49,11 @@ u16 net_pads[2];
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <time.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include "ctx_arm64.h"
+#else
 #include <ucontext.h>
+#endif
 typedef int SOCKET;
 #define INVALID_SOCKET (-1)
 #define closesocket close

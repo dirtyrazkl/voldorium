@@ -28,6 +28,8 @@
 !/port/art/
 !/port/tests/
 !/port/lobby/
+!/port/quest/
+/port/quest/**/out/
 
 # generated from the game's code or data
 /port/sh4c/m0_*.c

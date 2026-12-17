@@ -28,7 +28,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include "ctx_arm64.h"
+#else
 #include <ucontext.h>
+#endif
 #endif
 
 void (*m1_translated(u32 a))(SH4 *);
