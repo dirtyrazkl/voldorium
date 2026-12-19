@@ -2,7 +2,8 @@
 # Builds the Quest standalone APK (arm64, OpenGL ES 3.2, OpenXR) and installs it over USB.
 #   ./build.sh            build + install
 #   ./build.sh noinstall  build only
-#   ./build.sh push       also copy the game files (disc, BIOS font) to the headset (first time)
+#   ./build.sh push       also copy the game files (the .gdi in disc/gdi with its tracks, BIOS font)
+#                         to the headset (first time)
 # Needs the normal build first (rebuild_vr.sh: it makes build/sweep, the translated game code).
 # The APK holds the game's translated code: it is for this headset only, never share it.
 set -e
@@ -39,7 +40,13 @@ wait
 $CC -shared -Wl,--no-undefined -o $W/symfs/libsc_game.so $OBJ/game/*.o -lm -Wl,--build-id=none
 $TC/llvm-strip -o $OBJ/libsc_game.so $W/symfs/libsc_game.so	# symfs: with names, for the sampler (M1_SAMPLE)
 echo "[2/4] runtime (OpenGL ES, OpenXR, AAudio)"
-HF="$CF -DM1_GLES -I $V/toolchain/linux-deps/include -I $V/toolchain/linux-deps/include/SDL2 -I $XR/prefab/modules/headers/include \
+# SDL2 headers: toolchain/linux-deps, else the ones the PC build collected (work/sysinc)
+INC=$V/toolchain/linux-deps/include
+if [ ! -d "$INC/SDL2" ]; then
+  INC=$W/inc; mkdir -p "$INC"; ln -sfn "$V/work/sysinc/SDL2" "$INC/SDL2"
+  [ -e "$INC/SDL2/SDL.h" ] || { echo "SDL2 headers not found: run rebuild_vr.sh first"; exit 1; }
+fi
+HF="$CF -DM1_GLES -I $INC -I $INC/SDL2 -I $XR/prefab/modules/headers/include \
   -I $V/third_party/ggpo/src/include -I m1 -I $GLUE -DSC_BUILD_ID=\"quest\" -DSC_TRANSLATOR=\"$TID\" -DSDL_MAIN_HANDLED -Wno-unused"
 SRC="m1 hw hle threads maple ta tex render state netplay aica arm7 config online artdump artswap png module xr sdl_android android_main sampler"
 rm -f $OBJ/host/m1_*.o $OBJ/host/*.err
@@ -80,13 +87,25 @@ echo "built $OUT/soulcalibur-vr.apk ($(du -h "$OUT/soulcalibur-vr.apk" | cut -f1
 [ "$1" = noinstall ] && exit 0
 echo "[4/4] install"
 adb install -r "$OUT/soulcalibur-vr.apk" | tail -1
+[ "$1" = push ] || { echo "done: open 'SoulCalibur VR' from Unknown Sources. Log: adb logcat -s voldorium"; exit 0; }
 D=/sdcard/Android/data/$PKG/files
-if [ "$1" = push ]; then
+{
+  shopt -s nullglob nocaseglob; GDI=("$V"/disc/gdi/*.gdi); shopt -u nullglob nocaseglob
+  [ ${#GDI[@]} -eq 1 ] || { echo "need exactly one .gdi file in $V/disc/gdi (found ${#GDI[@]})"; exit 1; }
   # the app makes its folders at start (folders made by adb are closed to it)
   adb shell am start -n $PKG/android.app.NativeActivity >/dev/null; sleep 4; adb shell am force-stop $PKG
   adb shell ls $D/disc >/dev/null || { echo "the app did not make its folders"; exit 1; }
-  adb push "$V/disc/gdi/soulcalibur.gdi" "$V/disc/gdi/T2_FEED.BIN" $D/disc/
+  adb push "${GDI[0]}" $D/disc/soulcalibur.gdi	# the name the app looks for
+  # the tracks it names (quoted names may hold spaces); the game reads only the data at LBA 45000 up
+  python3 -c '
+import re, sys
+for l in open(sys.argv[1]):
+    m = re.match(r"\s*\d+\s+(\d+)\s+4\s+2352\s+(?:\"([^\"]+)\"|(\S+))", l)
+    if m and int(m[1]) >= 45000: print(m[2] or m[3])
+' "${GDI[0]}" > "$W/tracks.txt"
+  [ -s "$W/tracks.txt" ] || { echo "no data track in ${GDI[0]}"; exit 1; }
+  while IFS= read -r t <&3; do adb push "$(dirname "${GDI[0]}")/$t" $D/disc/; done 3< "$W/tracks.txt"
   adb push "$V/VR-build/biosfont.bin" "$V/VR-build/savestate_ranges.tsv" $D/
   [ -d "$V/VR-build/textures" ] && adb push "$V/VR-build/textures/." $D/textures/
-fi
+}
 echo "done: open 'SoulCalibur VR' from Unknown Sources. Log: adb logcat -s voldorium"

@@ -12,10 +12,15 @@ import hashlib
 import os
 import sys
 
-SUPPORTED = {
-    '1ST_READ.BIN': 'b3fb9dc3f0a366c528ab8b7526bdf6d84749bf1a',
-    'IP.BIN': '2b93a7cc56b0613e2381b2d52a47e793a6bdf1b1',
-}
+# SHA-1s of the two boot files; both must match the same entry
+SUPPORTED = [
+    # the original disc (Voldorium's own check)
+    {'1ST_READ.BIN': '967ca1fe2e8c7df57a5de1e83d939bed483cc6c9',
+     'IP.BIN': '38b8ef1fc65f53ccf154038d16e26a99ecc65875'},
+    # the image the VR fork is developed with: same release, slightly different boot files
+    {'1ST_READ.BIN': 'b3fb9dc3f0a366c528ab8b7526bdf6d84749bf1a',
+     'IP.BIN': '2b93a7cc56b0613e2381b2d52a47e793a6bdf1b1'},
+]
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(os.path.dirname(HERE), 'extracted')
 
@@ -69,11 +74,11 @@ def main():
     if '1ST_READ.BIN' not in files:
         raise SystemExit('1ST_READ.BIN not found on the disc')
     os.makedirs(OUT, exist_ok=True)
-    ok = True
+    digests = {name: hashlib.sha1(data).hexdigest() for name, data in files.items()}
+    ok = digests in SUPPORTED
     for name, data in files.items():
-        digest = hashlib.sha1(data).hexdigest()
-        match = digest == SUPPORTED[name]
-        ok &= match
+        digest = digests[name]
+        match = any(digest == s[name] for s in SUPPORTED)
         open(os.path.join(OUT, name), 'wb').write(data)
         print('%-13s %8d bytes  sha1 %s  %s' % (name, len(data), digest, 'ok' if match else 'NOT the supported release'))
     if not ok:
