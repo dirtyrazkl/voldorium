@@ -248,19 +248,52 @@ static aaudio_data_callback_result_t audio_cb(AAudioStream *s, void *user, void 
 		memset(out + n, 0, want - n);
 	return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
+static int a_channels = 2, a_freq = 44100;
+static aaudio_result_t audio_open(void)
+{
+	AAudioStreamBuilder *b;
+	aaudio_result_t r = AAudio_createStreamBuilder(&b);
+	if (r != AAUDIO_OK)
+		return r;
+	AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+	AAudioStreamBuilder_setChannelCount(b, a_channels);
+	AAudioStreamBuilder_setSampleRate(b, a_freq);
+	AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+	AAudioStreamBuilder_setDataCallback(b, audio_cb, 0);
+	r = AAudioStreamBuilder_openStream(b, &astream);
+	AAudioStreamBuilder_delete(b);
+	return r;
+}
+/* the headset sleeps (xr.c): the stream stops, and is made anew afterwards (the system may have
+   taken the old one away meanwhile) */
+void m1_android_audio(int on)
+{
+	if (!astream && !on)
+		return;
+	if (!on)
+	{
+		AAudioStream_requestStop(astream);
+		AAudioStream_close(astream);
+		astream = 0;
+		return;
+	}
+	const aaudio_result_t r = audio_open();
+	if (r != AAUDIO_OK)
+	{
+		astream = 0;
+		ALOG("AAudio: not opened again: %s", AAudio_convertResultToText(r));
+		return;
+	}
+	AAudioStream_requestStart(astream);
+}
 SDL_AudioDeviceID SDL_OpenAudioDevice(const char *device, int iscapture, const SDL_AudioSpec *want, SDL_AudioSpec *have, int allowed)
 {
 	(void)device, (void)iscapture, (void)allowed;
-	AAudioStreamBuilder *b;
-	if (AAudio_createStreamBuilder(&b) != AAUDIO_OK)
-		return set_err("AAudio: no stream builder"), 0;
-	AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-	AAudioStreamBuilder_setChannelCount(b, want->channels ? want->channels : 2);
-	AAudioStreamBuilder_setSampleRate(b, want->freq ? want->freq : 44100);
-	AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-	AAudioStreamBuilder_setDataCallback(b, audio_cb, 0);
-	const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &astream);
-	AAudioStreamBuilder_delete(b);
+	if (want->channels)
+		a_channels = want->channels;
+	if (want->freq)
+		a_freq = want->freq;
+	const aaudio_result_t r = audio_open();
 	if (r != AAUDIO_OK)
 		return set_err(AAudio_convertResultToText(r)), 0;
 	a_frame_bytes = 2 * AAudioStream_getChannelCount(astream);

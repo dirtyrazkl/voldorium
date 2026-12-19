@@ -1282,15 +1282,20 @@ static XrVector2f xrin_vec2(int a)
     return xri_GetVec2(xri_session, &gi, &st) == XR_SUCCESS && st.isActive ? st.currentState : z;
 }
 
+static void xr_input_release(void)	/* every button up, the sticks centred */
+{
+    struct xrv_feed *f = xri_feed;
+    if (f && (f->btn[0] || f->ax[0] || f->ay[0])) { f->btn[0] = 0; f->ax[0] = f->ay[0] = 0; f->seq++; }
+    xr_in_buttons = 0; xr_in_rstick[0] = xr_in_rstick[1] = 0;
+}
 static void xr_input_poll(void)
 {
     xr_input_setup();
     if (xri_in_state <= 0) return;
 
     struct xrv_feed *f = xri_feed;
-    if (xri_focused == 0) {		/* menu open / headset off: release everything */
-        if (f->btn[0] || f->ax[0] || f->ay[0]) { f->btn[0] = 0; f->ax[0] = f->ay[0] = 0; f->seq++; }
-        xr_in_buttons = 0; xr_in_rstick[0] = xr_in_rstick[1] = 0;
+    if (xri_focused == 0) {		/* menu open / headset off */
+        xr_input_release();
         return;
     }
 
@@ -1356,7 +1361,49 @@ static void xr_input_poll(void)
    through READY/SYNCHRONIZED/VISIBLE/FOCUSED; controller input is only active
    while FOCUSED. */
 static void xr3_recenter(void);
+/* The headset goes to sleep or is taken off: the runtime sends STOPPING and waits for xrEndSession;
+   only then does it offer the session again (READY) on waking up. Without that answer the game had
+   no controls and no picture after a sleep. On the Quest the game stands still in between (sound
+   too); on the PC it goes on in its window. */
+static int xri_begun = 1;	/* between xrBeginSession and xrEndSession */
+static void xr_session_begin_end(int begin)
+{
+    if (begin == xri_begun) return;
+    XrResult r;
+    if (begin) {
+        XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO };
+        bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+        r = xri_BeginSession(xri_session, &bi);
+    } else {
+        static PFN_xrEndSession es;
+        if (!es) es = (PFN_xrEndSession)xrin_f("xrEndSession");
+        if (!es) return;
+        r = es(xri_session);
+    }
+    printf("xr: session %s (%d)\n", begin ? "begun again" : "ended", (int)r);
+    if (r == XR_SUCCESS) xri_begun = begin;
+}
+static void xr_drain_events(void);
 static void xr_poll_events(void)
+{
+    xr_drain_events();
+#if defined(__ANDROID__)
+    extern volatile int m1_android_quit;
+    void m1_android_audio(int on);
+    if (!xri_begun) {
+        xr_input_release();
+        m1_android_audio(0);
+        printf("xr: paused until the headset is back\n");
+        while (!xri_begun && !m1_android_quit) {
+            usleep(20000);
+            xr_drain_events();
+        }
+        m1_android_audio(1);
+        printf("xr: going on\n");
+    }
+#endif
+}
+static void xr_drain_events(void)
 {
     static PFN_xrPollEvent pe;
     if (!pe) pe = (PFN_xrPollEvent)xrin_f("xrPollEvent");
@@ -1371,6 +1418,8 @@ static void xr_poll_events(void)
             const int s = (int)sc->state;
             printf("xr: session %s\n", s >= 0 && s <= 8 ? names[s] : "?");
             xri_focused = sc->state == XR_SESSION_STATE_FOCUSED;
+            if (sc->state == XR_SESSION_STATE_STOPPING) xr_session_begin_end(0);
+            else if (sc->state == XR_SESSION_STATE_READY) xr_session_begin_end(1);
         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             printf("xr: recentred by the headset\n");
             xr3_recenter();
@@ -1434,6 +1483,7 @@ static void xr_present_inner(unsigned tex, int rw, int rh) {
     XrResult vr;
 
     xr_poll_events();
+    if (!xri_begun) return;
 
     /* WaitFrame */
     XrFrameWaitInfo fwi = {.type = XR_TYPE_FRAME_WAIT_INFO};
@@ -1718,6 +1768,7 @@ int xr_frame_begin(void)
         printf("xr3d: 3D eye pass on, scale %.4f m per game unit, MR %s\n", xr3d_scale, xr3d_mr ? "on" : "off");
     }
     xr_poll_events();
+    if (!xri_begun) return 0;
     XrFrameWaitInfo fwi = {.type = XR_TYPE_FRAME_WAIT_INFO};
     xr3.fs = (XrFrameState){.type = XR_TYPE_FRAME_STATE};
     const double tw = xr_now();

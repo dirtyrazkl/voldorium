@@ -310,7 +310,12 @@ static void driver(void)
 			ggpo_set_prediction_window(gs, fight ? 8 : 1);
 			ggpo_set_frame_delay(gs, local_h, fight ? delay : menu_delay);
 		}
-		u16 local = (u16)(maple_script_buttons(netframe) | video_buttons() | maple_feed_buttons());
+		u16 local = (u16)(video_buttons() | maple_feed_buttons());
+		/* buttons held since before the match (the A that accepted the challenge) count only once
+		   released: the first frame took them as a press and chose the first character */
+		static u16 stale = 0xffff;
+		stale &= local;
+		local = (u16)((local & ~stale) | maple_script_buttons(netframe));
 		if (!GGPO_SUCCEEDED(ggpo_add_local_input(gs, local_h, &local, sizeof(local))))
 		{
 			ggpo_idle(gs, 1);	/* prediction barrier: wait for the remote inputs */
@@ -322,6 +327,18 @@ static void driver(void)
 			run_frame();
 			netframe++;
 			ggpo_advance_frame(gs);
+			/* a lobby match left through the game's own menus (pause menu: reset, exit; title, main
+			   menu and demo follow): both sides are here on the same frame, back to the menu */
+			const u32 now_mode = rd32(0x8c24a584);
+			if (prelude && (now_mode == 41 || (now_mode >= 8 && now_mode <= 11) || now_mode == 20 || now_mode == 21))
+			{
+				for (int i = 0; i < 25; i++)	/* half a second for the last inputs to reach the other side */
+				{
+					ggpo_idle(gs, 1);
+					Sleep(20);
+				}
+				online_return("The match has ended.");
+			}
 			if (netframe % 60 == 0 && netframe >= 120)
 			{
 				const int f = (int)netframe - 70, k = (f / 60) & 15;	/* f % 60 == 50 */

@@ -397,7 +397,12 @@ static void vblank_in(void)
 		else if (n)
 			m1_resim = 0, n = 0;
 	}
-	if (!m1_resim)
+	/* online fights: netplay.c paces the frames (wait_next_frame); a second clock here would only take
+	   away the slack for catching up. Elsewhere a loop may last several V Blanks: paced here */
+	static int net = -1;
+	if (net < 0)
+		net = getenv("M1_NET") != 0;
+	if (!m1_resim && !(net && rd32(0x8c24a584) == 1))
 		pace_frame();
 }
 

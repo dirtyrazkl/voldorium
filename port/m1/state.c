@@ -159,32 +159,56 @@ void state_load(SH4 *c, const u8 *buf)
 	sh4_set_host_fpmode(c->fpscr);
 }
 
-/* FNV-1a over the include ranges, the registers and the timer counter. Two things that differ between
-   machines without the game noticing are evened out: the sign of a "not a number" result (Intel
-   writes ffc00000, ARM 7fc00000), and the leftover in FPUL, the float / integer transfer register (VR draws
-   more scenery, so the last value through it is another one; code never keeps a value there across calls) */
+/* A checksum over the include ranges, the registers and the timer counter: FNV-1a steps over 8-byte
+   words in four lanes (a byte at a time took about 12 ms on the Quest, once a second: most of a frame). Two
+   things that differ between machines without the game noticing are evened out: the sign of a "not
+   a number" result (Intel writes ffc00000, ARM 7fc00000), and the leftover in FPUL, the float /
+   integer transfer register (VR draws more scenery, so the last value through it is another one;
+   code never keeps a value there across calls) */
+#define FNV_P 0x100000001b3ull
+static inline u64 even_nan(u64 v)
+{
+	if ((u32)v == 0xffc00000u)
+		v ^= 0x80000000ull;
+	if ((u32)(v >> 32) == 0xffc00000u)
+		v ^= 0x8000000000000000ull;
+	return v;
+}
 u64 state_checksum(const u8 *buf)
 {
-	u64 h = 0xcbf29ce484222325ull;
+	u64 h[4] = { 0xcbf29ce484222325ull, 0x84222325cbf29ce4ull, 0x9e3779b97f4a7c15ull, 0x7f4a7c159e3779b9ull };
 	for (int i = 0; i < nranges; i++)
 	{
 		const u32 n = ranges[i].hi - ranges[i].lo;
 		if (ranges[i].checked)
-			for (u32 k = 0; k < n; k += 4)
+		{
+			u32 k = 0;
+			for (; k + 32 <= n; k += 32)
+			{
+				u64 v[4];
+				memcpy(v, buf + k, 32);
+				for (int l = 0; l < 4; l++)
+				{
+					h[l] = (h[l] ^ even_nan(v[l])) * FNV_P;
+					h[l] ^= h[l] >> 32;
+				}
+			}
+			for (; k < n; k += 4)	/* the ranges are whole 4-byte words */
 			{
 				u32 v;
 				memcpy(&v, buf + k, 4);
-				if (v == 0xffc00000u)
-					v = 0x7fc00000u;
-				for (int j = 0; j < 32; j += 8)
-					h = (h ^ ((v >> j) & 0xff)) * 0x100000001b3ull;
+				h[0] = (h[0] ^ (v == 0xffc00000u ? 0x7fc00000u : v)) * FNV_P;
 			}
+		}
 		buf += n;
 	}
+	u64 r = h[0];
+	for (int l = 1; l < 4; l++)
+		r = ((r ^ (r >> 32)) * FNV_P) ^ h[l];
 	for (u32 k = 0; k < sizeof(SH4) + 4; k++)
 		if (k < offsetof(SH4, fpul) || k >= offsetof(SH4, fpscr))
-			h = (h ^ buf[k]) * 0x100000001b3ull;
-	return h;
+			r = (r ^ buf[k]) * FNV_P;
+	return r;
 }
 
 /* first differing checked bytes between two saved states, by Dreamcast address */

@@ -199,7 +199,17 @@ static u32 controller(u32 cmd, u32 port)
 		u32 vmu_autostart(void);
 		u32 video_buttons_b(void);
 		const struct pad_feed *feed = feed_map();
-		const u32 fb[2] = { feed ? feed->btn[0] : 0, feed ? feed->btn[1] : 0 };
+		u32 fb[2] = { feed ? feed->btn[0] : 0, feed ? feed->btn[1] : 0 };
+		if (port == 0 && !m1_net_active)
+		{	/* back from an online match: what is still held from it counts only once released */
+			static u32 stale = ~0u;
+			static int back = -1;
+			if (back < 0)
+				back = getenv("M1_BACK") != 0;
+			stale &= fb[0];
+			if (back)
+				fb[0] &= ~stale;
+		}
 		const u32 pressed = m1_net_active ? net_pads[port & 1]
 			: port ? (video_buttons_b() | fb[1])
 			: (pressed_now() | video_buttons()) | fb[0] | vmu_autostart();

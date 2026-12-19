@@ -822,8 +822,39 @@ static void flush_block(void)
 			SDL_PauseAudioDevice(dev, 1);	/* refill the cushion before playing on */
 			playing = 0;
 		}
+		/* the queue runs low (the game a little slower than the clock) or high: this block is
+		   played up to 4% longer / shorter, instead of a gap / a cut. In between: as it is */
+		static int stretch = -1;
+		if (stretch < 0)
+			stretch = !(getenv("M1_AUDIO_STRETCH") && !atoi(getenv("M1_AUDIO_STRETCH")));
+		int more = 0;
+		if (stretch && playing && nblock == 512)
+		{
+			const int q = (int)(queued / 4), low = cushion / 2, high = cushion + 44100 / 20;
+			if (q < low)
+				more = 4 + 16 * (low - q) / low;
+			else if (q > high)
+				more = -(4 + 16 * (q - high) / (44100 / 20));
+			more = more < -20 ? -20 : more;
+		}
 		if (queued < (Uint32)(cushion + 44100 / 10) * 4)
-			SDL_QueueAudio(dev, block, (Uint32)nblock * 4);
+		{
+			if (more)
+			{
+				static s16 out[2 * 540];
+				const int n = nblock + more;
+				for (int i = 0; i < n; i++)
+				{
+					const s64 at = (s64)i * ((nblock - 1) << 16) / (n - 1);
+					const int a = (int)(at >> 16), f = (int)(at & 0xffff), b = a + 1 < nblock ? a + 1 : a;
+					for (int c = 0; c < 2; c++)
+						out[2 * i + c] = (s16)(block[2 * a + c] + (int)(((s64)(block[2 * b + c] - block[2 * a + c]) * f) >> 16));
+				}
+				SDL_QueueAudio(dev, out, (Uint32)n * 4);
+			}
+			else
+				SDL_QueueAudio(dev, block, (Uint32)nblock * 4);
+		}
 		else
 			dropped += (u64)nblock;
 		if (!playing && SDL_GetQueuedAudioSize(dev) >= (Uint32)cushion * 4)	/* 46 ms cushion (VR 100 ms) */
