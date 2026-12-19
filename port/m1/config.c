@@ -167,7 +167,7 @@ static const char *const ini_notes[][3] = {
 	{ "game", "loading", "original (as fast as the Dreamcast's drive) or fast (instant); online: always original" },
 	{ "game", "vmu", "the memory card file (default: vmu_a1.bin next to the game)" },
 	{ "game", "unlock_all", "1: everything unlocked offline: characters, costumes, stages, extra modes, every Art Gallery picture and Mission Battle chapter (kept on your memory card, even after setting it back to 0), 0: as you earn them" },
-	{ "game", "update_check", "1: ask the lobby server for a newer version at the main menu (sends only the version), 0: never" },
+	{ "game", "update_check", "0: never (default in this VR fork), 1: ask the original Voldorium's server for a newer version of it (sends only the version)" },
 	{ "video", "fullscreen", "1 full screen, 0 a window (Alt+Enter or F11 switch while playing)" },
 	{ "video", "resolution", "native (your monitor's), 77%, 67%, 59% or 50% of native (drawn smaller, sharpened back up with AMD FSR 1), or a size such as 1920x1080: the size the game is drawn at" },
 	{ "video", "upscale", "fsr (AMD FSR 1, the default) or linear (plain): how a picture drawn smaller than the screen is enlarged" },
@@ -190,7 +190,7 @@ static const char *const ini_notes[][3] = {
 	{ "net", "delay", "fight input delay in frames online (default 2; rollback covers the rest)" },
 	{ "net", "menu_delay", "menu input delay in frames online; raise it if menus stutter over long distances" },
 	{ "net", "name", "your nickname in the Online Versus lobby (empty: shown as OPPONENT)" },
-	{ "net", "lobby", "lobby server as host:port (empty: the public lobby; none: internet lobby off)" },
+	{ "net", "lobby", "your own lobby server as host:port (port/lobby), for play over the internet; empty: players on the same network only" },
 };
 static const char *ini_note(const char *section, const char *key)
 {
@@ -205,8 +205,13 @@ void config_save(void)
 	if (!ini_path[0])
 		return;
 	FILE *f = fopen(ini_path, "w");
+	if (!f && !remove(ini_path))	/* Quest: a file copied in with adb is read-only for the game, but may be replaced */
+		f = fopen(ini_path, "w");
 	if (!f)
+	{
+		printf("settings not saved: cannot write %s\n", ini_path);
 		return;
+	}
 	fprintf(f, "; Voldorium settings (README.txt has more). Most of them are also in the game: GRAPHICS\n"
 			   "; in the main menu. A line starting with ; is a note; changes here apply at the next start.\n");
 	static const char *order[] = { "game", "video", "vr", "audio", "keys", "pad", "net", "debug" };

@@ -70,6 +70,7 @@ u64 state_checksum(const u8 *buf);
 void *m1_fiber_current(void);
 u32 maple_script_buttons(u64 frame);
 u32 video_buttons(void);
+u32 maple_feed_buttons(void);	/* the headset's controllers (external pad feed) */
 void video_title(const char *status);
 
 static GGPOSession *gs;
@@ -170,6 +171,7 @@ static int sum_frame[16];
 static void run_frame(void) { to_game(); }	/* back at the next loop top */
 
 static bool __cdecl cb_begin(const char *game) { (void)game; return true; }
+static void dump_state(const u8 *b, int frame);
 static bool __cdecl cb_save(unsigned char **buffer, int *len, int *checksum, int frame)
 {
 	u8 *b = pool_get();
@@ -177,12 +179,31 @@ static bool __cdecl cb_save(unsigned char **buffer, int *len, int *checksum, int
 	*buffer = b;
 	*len = (int)state_size();
 	*checksum = 0;
+	dump_state(b, frame);
 	if (frame % 60 == 50)
 	{
 		sums[(frame / 60) & 15] = state_checksum(b);
 		sum_frame[(frame / 60) & 15] = frame;
 	}
 	return true;
+}
+/* tests: M1_NET_DUMP=a,b,c writes the state saved at those frames to net_state_<frame>.bin (a frame
+   run again overwrites its file, so the last one is final), to find what two sides disagree on */
+static void dump_state(const u8 *b, int frame)
+{
+	static const char *e;
+	static int init;
+	if (!init)
+		e = getenv("M1_NET_DUMP"), init = 1;
+	for (const char *p = e; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : 0)
+		if (atoi(p) == frame)
+		{
+			char name[64];
+			snprintf(name, sizeof(name), "net_state_%d.bin", frame);
+			FILE *f = fopen(name, "wb");
+			if (f)
+				fwrite(b, 1, state_size(), f), fclose(f);
+		}
 }
 static bool __cdecl cb_load(unsigned char *buffer, int len)
 {
@@ -266,7 +287,7 @@ static void driver(void)
 			static u32 since;
 			if (!since)
 				since = now_ms();
-			if (prelude && now_ms() - since > 20000)	/* a lobby match that never connects */
+			if (prelude && now_ms() - since > 45000)	/* a lobby match that never connects (a Quest restarts slower than a PC) */
 			{
 				online_return("Could not connect. Check your firewall.");
 			}
@@ -289,7 +310,7 @@ static void driver(void)
 			ggpo_set_prediction_window(gs, fight ? 8 : 1);
 			ggpo_set_frame_delay(gs, local_h, fight ? delay : menu_delay);
 		}
-		u16 local = (u16)(maple_script_buttons(netframe) | video_buttons());
+		u16 local = (u16)(maple_script_buttons(netframe) | video_buttons() | maple_feed_buttons());
 		if (!GGPO_SUCCEEDED(ggpo_add_local_input(gs, local_h, &local, sizeof(local))))
 		{
 			ggpo_idle(gs, 1);	/* prediction barrier: wait for the remote inputs */

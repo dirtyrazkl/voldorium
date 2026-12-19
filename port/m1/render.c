@@ -5199,14 +5199,25 @@ static float xr3d_heading;	/* the game camera's smoothed heading on the stage (r
 static int xr3d_heading_set;
 /* VR ROOM: the height the fighters stand on (stage space). Their lowest corner each frame (feet,
    or a body lying down); the ground is the lowest of those over the last ~2 s, so jumps do not
-   lift it; it follows changes (a new stage, a lower floor) smoothly. Resets on cuts. */
+   lift it; it follows changes smoothly.
+   Ring outs: once both fighters have stood on the ground together, one that drops more than 0.6 m
+   below it has fallen out and no longer counts, or the stage (and the winner) would rise as the
+   other falls; xr3d_update_focus holds the view still meanwhile (xr3d_fallen). Both that low and
+   steady for 3 s: a lower floor after all. A new fight starts afresh. M1_XR_RINGOUT=0: old */
 static float xr3d_room_g;	/* this frame's ground (stage y) */
+static int xr3d_fallen;	/* VR ROOM: bit 0 P1, bit 1 P2 is below the ground (ring out) */
 static float xr3d_ground(const TaCtx *c)
 {
 	enum { W = 120 };
-	static float hist[W], g;
-	static int n, pos, have;
-	float low = 1e30f;
+	static float hist[2][W], g, prev[2];	/* per fighter: a falling one leaves no trace in the ground */
+	static int n, pos, have, settled, steady, on = -1;
+	static u64 last_render;
+	if (on < 0)
+		on = !(getenv("M1_XR_RINGOUT") && !atoi(getenv("M1_XR_RINGOUT")));
+	if (on && rendered > last_render + 30)	/* not drawn for a while: another fight */
+		n = pos = have = settled = steady = xr3d_fallen = 0;
+	last_render = rendered;
+	float low2[2] = { 1e30f, 1e30f }, low = 1e30f;
 	for (u32 i = 0; i < c->np; i++)
 		if (c->p[i].owner == 0x8c03cf60u && c->p[i].cls == 0)
 			for (u32 k = 0; k < c->p[i].count; k++)
@@ -5216,15 +5227,57 @@ static float xr3d_ground(const TaCtx *c)
 				{
 					float q[3];
 					xr3d_to_stage(t, q);
-					low = q[1] < low ? q[1] : low;
+					float *l = &low2[c->p[i].player == 2];
+					*l = q[1] < *l ? q[1] : *l;
 				}
 			}
+	{	/* tests: M1_XR_FAKEFALL=frames: P2 falls like in a ring out (to -30 m) for 4 s of every that many frames */
+		static int fake = -1;
+		if (fake < 0)
+			fake = getenv("M1_XR_FAKEFALL") ? atoi(getenv("M1_XR_FAKEFALL")) : 0;
+		const int at = fake ? (int)(rendered % (u64)fake) : 0;
+		if (at && at < 240 && low2[1] < 1e29f)
+			low2[1] -= fminf(30, 4.9f * (at / 60.f) * (at / 60.f));
+	}
+	const int seen = (low2[0] < 1e29f) | (low2[1] < 1e29f) << 1;
+	int fallen = 0;
+	if (on && settled > 30)
+	{
+		for (int k = 0; k < 2; k++)
+			if (!(seen >> k & 1))
+				fallen |= xr3d_fallen & 1 << k;	/* out of sight: as it was */
+			else if (low2[k] < g - 0.6f)
+				fallen |= 1 << k;
+		steady = seen == 3 && fallen == 3 && fabsf(low2[0] - prev[0]) < 0.03f && fabsf(low2[1] - prev[1]) < 0.03f ? steady + 1 : 0;
+		if (steady > 180)
+			fallen = 0, n = pos = have = steady = 0;
+	}
+	else if (seen == 3 && fabsf(low2[0] - low2[1]) < 0.3f)
+		settled++;
+	else
+		settled = 0;
+	prev[0] = low2[0], prev[1] = low2[1];
+	if (fallen != xr3d_fallen)
+		printf("xr3d: ring out: P1 %s, P2 %s (ground %.2f, lowest P1 %.2f P2 %.2f)\n", fallen & 1 ? "fallen" : "in", fallen & 2 ? "fallen" : "in", g,
+			   seen & 1 ? low2[0] : 0.f, seen & 2 ? low2[1] : 0.f);
+	xr3d_fallen = fallen;
+	for (int k = 0; k < 2; k++)
+		if (!(fallen >> k & 1))
+			low = low2[k] < low ? low2[k] : low;
 	if (low > 1e29f)
 		return have ? g : 0;
-	hist[pos] = low, pos = (pos + 1) % W, n += n < W;
+	for (int w = 0; w < 2; w++)
+		if (fallen >> w & 1)
+			for (int k = 0; k < W; k++)
+				hist[w][k] = low2[w] = 1e30f;	/* nor later, when it is back for the next round */
+	hist[0][pos] = low2[0], hist[1][pos] = low2[1], pos = (pos + 1) % W, n += n < W;
 	float m = 1e30f;
 	for (int k = 0; k < n; k++)
-		m = hist[k] < m ? hist[k] : m;
+		for (int w = 0; w < 2; w++)
+			if (!(fallen >> w & 1))
+				m = hist[w][k] < m ? hist[w][k] : m;
+	if (m > 1e29f)
+		return g;
 	if (!have || fabsf(m - g) > 1.5f)
 		g = m, have = 1;	/* first frame, or a cut to another place: at once */
 	else
@@ -5267,8 +5320,13 @@ static void xr3d_room_flip_update(const double ps[3][4], float hx, float hz)
 
 static void xr3d_update_focus(const TaCtx *c)
 {
-	static int have;
+	static int have, was_fallen;
 	double sx = 0, sz = 0;
+	if (xr3d_room && xr3d_fallen)
+	{	/* VR ROOM, a ring out: the view stays with the ring, not with the one falling */
+		was_fallen = 1;
+		return;
+	}
 	u32 n = 0;
 	for (u32 i = 0; i < c->np; i++)
 	{
@@ -5383,6 +5441,8 @@ static void xr3d_update_focus(const TaCtx *c)
 					}
 				}
 				had = byplayer;
+				if (byplayer && was_fallen)
+					reset = 1, was_fallen = 0;	/* the next round after a ring out */
 				if (byplayer && getenv("M1_XR_SIDELOG") && rendered % 60 == 0)
 					printf("xr3d: sides render %llu P1 screen x %.0f P2 %.0f, heading %.0f deg\n", (unsigned long long)rendered, ps[1][3] / ps[1][2], ps[2][3] / ps[2][2], xr3d_heading * 57.29578f);
 				if (reset && (getenv("M1_XR_SEQ") || getenv("M1_XR_SIDELOG")))
@@ -6095,7 +6155,13 @@ static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 			memcpy(xr3d_pr, pr, sizeof(xr3d_pr));
 			xr3d_lockcheck(c);
 			xr3d_update_focus(c);
-			if (!getenv("M1_XR_ROOM"))
+			if (getenv("M1_XR_ROOM"))
+			{	/* VR ROOM: the ground too */
+				const float g = xr3d_ground(c);
+				if (getenv("M1_XR_SIDELOG") && rendered % 30 == 0)
+					printf("xr3d: room render %llu focus %.2f %.2f ground %.2f fallen %d\n", (unsigned long long)rendered, xr3d_focus[0], xr3d_focus[1], g, xr3d_fallen);
+			}
+			else
 			{	/* the world cache learns every frame, as in the headset */
 				const u32 kv = c->nv, kp = c->np;
 				xr3d_cache_add(c);

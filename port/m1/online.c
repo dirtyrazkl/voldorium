@@ -250,7 +250,10 @@ static char my_name[16];
 static int lobby_open;
 static unsigned lobby_sig;
 
-#define LOBBY_SERVER "147.15.149.200:7100"	/* sc-lobby on Oracle Cloud (Montreal) */
+/* VR fork: no built-in server, so ONLINE VERSUS finds players on the same network. The original
+   project's lobby serves its own releases only and asks forks to run their own (port/lobby/README.md);
+   [net] lobby = host:port uses one. */
+#define LOBBY_SERVER "none"
 static struct sockaddr_in server_addr;
 static int server_on;
 static DWORD server_sent;
@@ -605,7 +608,7 @@ static void on_server(char *m)
 			const int ms = (int)(now - server_sent);
 			my_server_rtt = my_server_rtt < 0 ? ms : (my_server_rtt * 3 + ms) / 4;
 		}
-		for (char *it = strtok(m + 10, " "); it; it = strtok(0, " "))
+		for (char *it = strlen(m) > 10 ? strtok(m + 10, " ") : 0; it; it = strtok(0, " "))
 		{
 			unsigned id;
 			char name[16], addr[32];
@@ -766,6 +769,14 @@ static void poll(void)
 /* starts this program again on the same disc with extra arguments; the log continues in the
    same output (inherited handles). Tests: M1_CHILD_SECONDS gives the new process a time limit,
    M1_CHILD_PADS replaces its M1_PADS script. */
+#ifdef __ANDROID__
+int m1_android_relaunch(const char *extra, const char *pads);	/* android_main.c: Android starts the app again */
+static int relaunch(const char *extra)
+{
+	(void)env_put;
+	return m1_android_relaunch(extra, getenv("M1_CHILD_PADS"));
+}
+#else
 static int relaunch(const char *extra)
 {
 	char exe[1024], cmd[1400];
@@ -826,6 +837,7 @@ static int relaunch(const char *extra)
 	return 1;
 #endif
 }
+#endif
 
 /* restarts this program into the session: both sides boot into VS BATTLE (config.c --versus);
    relay: the match goes through the lobby server's relay with that token */
@@ -941,7 +953,7 @@ static void build_lines(u32 cur)
 	{
 	case L_SEARCH:
 		if (!npeers)
-			line("SEARCHING...", noted ? note : "Looking for players around the world.", V_STATUS, 1);
+			line("SEARCHING...", noted ? note : server_on ? "Looking for players around the world." : "Looking for players on your network.", V_STATUS, 1);
 		for (int i = 0; i < npeers && i < POOL_N - (latest[0] != 0); i++)	/* room for the UPDATE line */
 		{
 			if (peers[i].ping >= 0)
@@ -1257,7 +1269,7 @@ static void use_slot(int kind)
    its own (up to three times, a second apart, then 5 s for the answer); its "LATEST x.y.z", when
    newer than this version, goes into the main menu's corner (render.c), the help lines and an
    UPDATE line on GRAPHICS' second page. Nothing waits for it and nothing is shown without an
-   answer. Off with [game] update_check = 0 or [net] lobby = none, and in an online match.
+   answer. Only with [game] update_check = 1 (VR fork: off by default), never with [net] lobby = none, and in an online match.
    M1_LATEST=x.y.z (tests): that answer, without asking. */
 static int version_newer(const char *v)
 {
@@ -1300,7 +1312,9 @@ static void update_check(void)
 			return;
 		}
 		const char *on = config_get("game", "update_check");
-		if ((on && !strcmp(on, "0")) || !net_startup() || !lobby_server(&srv))
+		/* off unless asked for: in this fork it would contact the original project's server and
+		   point at its releases, which have no VR */
+		if (!on || strcmp(on, "1") || !net_startup() || !lobby_server(&srv))
 			return;
 		s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 		if (s == INVALID_SOCKET)

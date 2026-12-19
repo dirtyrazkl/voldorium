@@ -26,6 +26,7 @@
 #include "m1.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 
 u32 hw_state_size(void);
 void hw_state_save(void *p);
@@ -158,7 +159,10 @@ void state_load(SH4 *c, const u8 *buf)
 	sh4_set_host_fpmode(c->fpscr);
 }
 
-/* FNV-1a over the include ranges, the registers and the timer counter */
+/* FNV-1a over the include ranges, the registers and the timer counter. Two things that differ between
+   machines without the game noticing are evened out: the sign of a "not a number" result (Intel
+   writes ffc00000, ARM 7fc00000), and the leftover in FPUL, the float / integer transfer register (VR draws
+   more scenery, so the last value through it is another one; code never keeps a value there across calls) */
 u64 state_checksum(const u8 *buf)
 {
 	u64 h = 0xcbf29ce484222325ull;
@@ -166,12 +170,20 @@ u64 state_checksum(const u8 *buf)
 	{
 		const u32 n = ranges[i].hi - ranges[i].lo;
 		if (ranges[i].checked)
-			for (u32 k = 0; k < n; k++)
-				h = (h ^ buf[k]) * 0x100000001b3ull;
+			for (u32 k = 0; k < n; k += 4)
+			{
+				u32 v;
+				memcpy(&v, buf + k, 4);
+				if (v == 0xffc00000u)
+					v = 0x7fc00000u;
+				for (int j = 0; j < 32; j += 8)
+					h = (h ^ ((v >> j) & 0xff)) * 0x100000001b3ull;
+			}
 		buf += n;
 	}
 	for (u32 k = 0; k < sizeof(SH4) + 4; k++)
-		h = (h ^ buf[k]) * 0x100000001b3ull;
+		if (k < offsetof(SH4, fpul) || k >= offsetof(SH4, fpscr))
+			h = (h ^ buf[k]) * 0x100000001b3ull;
 	return h;
 }
 

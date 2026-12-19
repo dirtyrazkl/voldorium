@@ -15,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define ALOG(...) __android_log_print(ANDROID_LOG_INFO, "voldorium", __VA_ARGS__)
 
@@ -23,14 +24,15 @@ jobject m1_android_activity;
 volatile int m1_android_quit;
 int m1_android_run(int argc, char **argv);	/* m1.c */
 
-static char dir[512], gdi[640], logpath[640];
+static char dir[512], gdi[640], logpath[640], argpath[640];
+static int continued;	/* started again by m1_android_relaunch: the log goes on */
 
 /* the game's stdout and stderr: to logcat and to m1_log.txt, line by line */
 static int log_pipe[2];
 static void *log_thread(void *arg)
 {
 	(void)arg;
-	FILE *in = fdopen(log_pipe[0], "r"), *f = fopen(logpath, "w");
+	FILE *in = fdopen(log_pipe[0], "r"), *f = fopen(logpath, continued ? "a" : "w");
 	char line[2048];
 	while (in && fgets(line, sizeof(line), in))
 	{
@@ -60,6 +62,98 @@ static void load_env_file(void)
 		fclose(f);
 }
 
+/* Online Versus starts and leaves a match by starting the program again (online.c). An app cannot
+   start its own executable, so here the arguments go into a private file and Android is asked to
+   open the app afresh; the caller then ends this process. The file is read once, and only when it
+   is new, so a start from the headset's menu never joins an old match. Line 1: the arguments;
+   then the test variables, which quest_env.txt must not bring back. */
+static void *restart_thread(void *ok);
+int m1_android_relaunch(const char *extra, const char *pads)
+{
+	FILE *f = fopen(argpath, "w");
+	if (!f)
+		return 0;
+	fprintf(f, "%s\nM1_PADS=%s\n", extra, pads ? pads : getenv("M1_PADS") ? getenv("M1_PADS") : "");
+	fprintf(f, "M1_LOBBY_TEST=%s\n", getenv("M1_LOBBY_TEST") ? getenv("M1_LOBBY_TEST") : "");
+	fclose(f);
+	ALOG("restarting the app: %s", extra);
+	/* from a thread of its own: the netplay driver runs on a stack Java does not know */
+	pthread_t t;
+	int ok = 0;
+	if (!pthread_create(&t, 0, restart_thread, &ok))
+		pthread_join(t, 0);
+	if (!ok)
+		remove(argpath);
+	return ok;
+}
+static void *restart_thread(void *ok)
+{
+	JNIEnv *e;
+	if ((*m1_android_vm)->AttachCurrentThread(m1_android_vm, &e, 0))
+		return 0;
+	jobject act = m1_android_activity;
+	jclass ca = (*e)->GetObjectClass(e, act), ci = (*e)->FindClass(e, "android/content/Intent");
+	jobject in = (*e)->CallObjectMethod(e, act, (*e)->GetMethodID(e, ca, "getIntent", "()Landroid/content/Intent;"));
+	jobject it = (*e)->NewObject(e, ci, (*e)->GetMethodID(e, ci, "<init>", "(Landroid/content/Intent;)V"), in);
+	(*e)->CallObjectMethod(e, it, (*e)->GetMethodID(e, ci, "setFlags", "(I)Landroid/content/Intent;"),
+						   0x10000000 | 0x00008000);	/* NEW_TASK | CLEAR_TASK */
+	(*e)->CallVoidMethod(e, act, (*e)->GetMethodID(e, ca, "startActivity", "(Landroid/content/Intent;)V"), it);
+	const int failed = (*e)->ExceptionCheck(e);
+	if (failed)
+		(*e)->ExceptionDescribe(e), (*e)->ExceptionClear(e);
+	*(int *)ok = !failed;
+	(*m1_android_vm)->DetachCurrentThread(m1_android_vm);
+	return 0;
+}
+
+/* the arguments a relaunch left, split like a command line ("..." quotes one) */
+static int relaunch_args(char **argv, int argc, int max)
+{
+	static char args[1024];
+	char line[8192];
+	struct stat st;
+	FILE *f = fopen(argpath, "r");
+	if (!f)
+		return argc;
+	const int fresh = !fstat(fileno(f), &st) && time(0) - st.st_mtime < 60;
+	remove(argpath);
+	if (fresh && fgets(args, sizeof(args), f))
+	{
+		continued = 1;
+		args[strcspn(args, "\n")] = 0;
+		while (fgets(line, sizeof(line), f))
+		{
+			line[strcspn(line, "\n")] = 0;
+			char *eq = strchr(line, '=');
+			if (!eq)
+				continue;
+			*eq = 0;
+			if (eq[1])
+				setenv(line, eq + 1, 1);
+			else
+				unsetenv(line);
+		}
+		for (char *q = args; *q && argc < max;)
+		{
+			while (*q == ' ')
+				q++;
+			if (!*q)
+				break;
+			const int quoted = *q == '"';
+			argv[argc++] = q += quoted;
+			while (*q && (quoted ? *q != '"' : *q != ' '))
+				q++;
+			if (*q)
+				*q++ = 0;
+		}
+	}
+	fclose(f);
+	return argc;
+}
+
+static char *game_argv[32] = { "voldorium", "--disc", gdi };
+static int game_argc = 3;
+
 void m1_sampler_start(const char *dir);	/* sampler.c: M1_SAMPLE=1 */
 static void *game_thread(void *arg)
 {
@@ -67,8 +161,7 @@ static void *game_thread(void *arg)
 	m1_sampler_start(dir);
 	if (chdir(dir))
 		ALOG("cannot enter %s", dir);
-	char *argv[] = { "voldorium", "--disc", gdi, 0 };
-	const int rc = m1_android_run(3, argv);
+	const int rc = m1_android_run(game_argc, game_argv);
 	ALOG("game ended (%d)", rc);
 	fflush(stdout);
 	exit(rc);
@@ -117,6 +210,8 @@ void android_main(struct android_app *app)
 	snprintf(feed, sizeof(feed), "%s/vold-pad", app->activity->internalDataPath ? app->activity->internalDataPath : dir);
 	setenv("M1_PAD_FEED", feed, 1);
 	load_env_file();
+	snprintf(argpath, sizeof(argpath), "%s/relaunch.txt", app->activity->internalDataPath ? app->activity->internalDataPath : dir);
+	game_argc = relaunch_args(game_argv, game_argc, 31);
 
 	if (!pipe(log_pipe))
 	{

@@ -158,6 +158,13 @@ static const struct pad_feed *feed_map(void)	/* NULL without a feed, mapped once
 }
 extern u16 net_pads[2];
 
+/* netplay.c: the buttons held on the headset's controllers (VR sends them through the feed) */
+u32 maple_feed_buttons(void)
+{
+	const struct pad_feed *feed = feed_map();
+	return feed ? feed->btn[0] : 0;
+}
+
 /* netplay.c: the script's buttons at a netplay frame (in M1_NET mode M1_PADS counts those) */
 u32 maple_script_buttons(u64 frame)
 {
@@ -216,8 +223,10 @@ static u32 controller(u32 cmd, u32 port)
 		w16((u16)(~pressed | 0xf901));
 		w8(pressed & 0x2000 ? 0xff : 0);	/* right trigger */
 		w8(pressed & 0x1000 ? 0xff : 0);	/* left trigger */
-		const int ax = (feed ? feed->ax[port & 1] : 0) + 0x80;
-		const int ay = (feed ? feed->ay[port & 1] : 0) + 0x80;
+		/* netplay: centred, as the stick is not among the synchronised inputs (the D-pad bits are);
+		   this side's own stick would put the two games out of step */
+		const int ax = (feed && !m1_net_active ? feed->ax[port & 1] : 0) + 0x80;
+		const int ay = (feed && !m1_net_active ? feed->ay[port & 1] : 0) + 0x80;
 		w8(ax < 1 ? 1 : ax > 255 ? 255 : ax);	/* analog X and Y: centered 0x80, the feed's offsets added */
 		w8(ay < 1 ? 1 : ay > 255 ? 255 : ay);
 		w8(0x80);

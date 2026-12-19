@@ -203,8 +203,8 @@ From 1.1.6 on, the game says when a newer version is out: the main menu's corner
 `ver. 1.1.6 (1.1.7 is out)`, and ONLINE VERSUS and GRAPHICS > MORE SETTINGS get a green
 **UPDATE TO 1.1.7** line that opens the release page in your browser (the line is in ONLINE
 VERSUS and green from 1.1.7 on). Nothing is downloaded or installed for you. The game
-asks the lobby server once per start, sending only its version number; `[game] update_check = 0`
-turns it off. Older versions see an entry named UPDATE NOW at the top of the Online Versus
+asks the lobby server once per start, sending only its version number. **In this VR fork the check is
+off**, as it announces the original Voldorium, which has no VR; `[game] update_check = 1` turns it on. Older versions see an entry named UPDATE NOW at the top of the Online Versus
 player list instead. To hear about each release by email, use **Watch > Custom > Releases** on
 this repository.
 
@@ -351,8 +351,9 @@ network) who are searching with the same build. Pick one to challenge; the other
 your ping and accepts or declines. Players are shown as OPPONENT unless they set a nickname
 (`[net] name = ...` in `voldorium.ini`); computer names are never sent. Both players must have
 built from the same sources: the lobby only matches identical builds. The official lobby is for official
-Voldorium releases only: changed builds and forks are shown NOT OFFICIAL and must run their own
-lobby (`port/lobby`).
+Voldorium releases only, so **this VR fork does not contact it**: players on the same network find each
+other directly, and play over the internet needs your own lobby server (`port/lobby`, `[net] lobby`).
+Quest and PC builds of the same sources share one key and can play each other.
 
 Online matches run without your memory card, so both players run exactly the same game. Instead,
 both players get **everything unlocked** from the start, whatever their own saves hold: every
@@ -372,7 +373,7 @@ closed.
 | | `loading` | `original`, `fast` | ✓ | Disc reads at the Dreamcast drive's speed, or instant; `fast` also speeds up the memory card save screen. Online is always `original`. |
 | | `vmu` | file | | The memory card (default `vmu_a1.bin` next to the game). |
 | | `unlock_all` | `0`, `1` | | `1` unlocks everything offline: characters (no NEW labels), costumes, stages, extra modes, all 338 Art Gallery pictures and every Mission Battle chapter. Added to what your memory card holds and saved on it, so it stays unlocked after setting it back to `0` (back up `vmu_a1.bin` first to keep a copy without it). |
-| | `update_check` | `1`, `0` | | Asks the lobby server for a newer version at the main menu (sends only the version). |
+| | `update_check` | `0`, `1` | | Off by default in this VR fork. `1` asks the original Voldorium's lobby server for a newer version at the main menu (sends only the version). |
 | `[video]` | `fullscreen` | `1`, `0` | ✓ | Full screen or a window (also Alt+Enter / F11). |
 | | `resolution` | `native`, `77%`, `67%`, `59%`, `50%`, `1920x1080`, `1920x1200`... | ✓ | The size the game is drawn at, and its shape: your monitor's (from 4:3 to 16:9; wider screens get side bars), a share of it that AMD FSR 1 sharpens back up to full size (for slower PCs), or a 16:9, 16:10 or 4:3 size. |
 | | `upscale` | `fsr`, `linear` | | How a picture drawn smaller than the screen is enlarged: AMD FSR 1 (default) or plain bilinear. |
@@ -393,7 +394,7 @@ closed.
 | | `delay` | frames, `2` | | Fight input delay online; rollback covers the rest. |
 | | `menu_delay` | frames, `8` | | Menu input delay online; raise it over long distances. |
 | | `peer`, `player` | `address:port`, `1`/`2` | | Manual connections without the lobby (README.txt). |
-| | `lobby` | `host:port`, `none` | | Your own lobby server; `none` turns the internet lobby off. |
+| | `lobby` | `host:port`, `none` | | Your own lobby server; empty or `none`: players on the same network only. |
 
 More detail is in `port/README.md` and in the README.txt of the player folder.
 
@@ -427,7 +428,8 @@ online players still meet whatever their screens. The defaults (full screen, VSy
 
 ## Hosting a lobby server
 
-The game uses a public lobby by default. To run your own, see `port/lobby/README.md`
+This VR fork uses no lobby server unless you set one. To run your own, see `port/lobby/README.md`
+(start it with `SC_OFFICIAL_ONLY=0`, as fork builds are not in its list)
 (`sc_lobby.py`, UDP 7100 lobby and 7101 relay, with a systemd unit) and set
 `[net] lobby = host:7100` on every player's copy.
 

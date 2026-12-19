@@ -18,6 +18,9 @@ TID=$(cd "$P/sh4c" && python3 -c "
 import hashlib
 fs=['sh4c.py','sweep.py','extra_entries.txt','hooks.txt','module.c','fsca.c']
 print(hashlib.sha1(b''.join(open(f,'rb').read().replace(b'\r\n',b'\n') for f in fs)).hexdigest()[:12])")
+# Online Versus lists players of the same build: the PC build's key, as Quest and PC stay in step
+BID=$(cd "$V" && python3 -c "import sys; sys.path.insert(0,'tools'); sys.dont_write_bytecode=True; import build; print(build.build_id())")
+[ ${#BID} -eq 12 ] || { echo "no build key from tools/build.py"; exit 1; }
 # -O2 on the Quest (the PC build uses -O1); QOPT=-O1 ./build.sh for the old setting.
 # A change of QOPT rebuilds the game code (the setting is kept in obj/opt).
 QOPT=${QOPT:--O2}
@@ -47,7 +50,7 @@ if [ ! -d "$INC/SDL2" ]; then
   [ -e "$INC/SDL2/SDL.h" ] || { echo "SDL2 headers not found: run rebuild_vr.sh first"; exit 1; }
 fi
 HF="$CF -DM1_GLES -I $INC -I $INC/SDL2 -I $XR/prefab/modules/headers/include \
-  -I $V/third_party/ggpo/src/include -I m1 -I $GLUE -DSC_BUILD_ID=\"quest\" -DSC_TRANSLATOR=\"$TID\" -DSDL_MAIN_HANDLED -Wno-unused"
+  -I $V/third_party/ggpo/src/include -I m1 -I $GLUE -DSC_BUILD_ID=\"$BID\" -DSC_TRANSLATOR=\"$TID\" -DSDL_MAIN_HANDLED -Wno-unused"
 SRC="m1 hw hle threads maple ta tex render state netplay aica arm7 config online artdump artswap png module xr sdl_android android_main sampler"
 rm -f $OBJ/host/m1_*.o $OBJ/host/*.err
 for n in $SRC; do

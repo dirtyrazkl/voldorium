@@ -75,8 +75,8 @@ challenge that player; they choose ACCEPT or DECLINE. The game then restarts bot
 straight into VS BATTLE character select, connected (rollback in fights). No ports to set.
 The first time, Windows may ask whether Voldorium may use the network: allow it (private
 networks), or the lobby stays empty.
-Players on other networks (over the internet) appear in the same list, through the lobby
-server: still no ports to set. If your router blocks a direct connection, the match goes
+This VR fork has no lobby server built in. With one set ([net] lobby = host:port, the same on
+every copy), players on other networks (over the internet) appear in the same list: still no ports to set. If your router blocks a direct connection, the match goes
 through the server's relay automatically.
 Online matches run without your memory card (both players must run exactly the same game), so
 both players get everything unlocked from the start, whatever their own saves hold: every
@@ -170,7 +170,7 @@ only its version number). If one is, the lower right corner reads "ver. 1.1.6 (1
 and ONLINE VERSUS and GRAPHICS > MORE SETTINGS have UPDATE TO 1.1.7 (in green), which opens the
 download page in your browser.
 Nothing is downloaded or installed for you: unpack the new version and copy voldorium.ini and
-vmu_a1.bin into it. [game] update_check = 0 turns the check off. Online Versus only matches
+vmu_a1.bin into it. This VR fork has the check off; [game] update_check = 1 turns it on. Online Versus only matches
 players of the same version.
 
 voldorium.ini
@@ -184,7 +184,7 @@ marked * are also in the game (GRAPHICS). Edit it while the game is closed.
          unlock_all   1: everything unlocked offline: characters (no NEW labels), costumes,
                       stages, extra modes, all Art Gallery pictures, all Mission Battle
                       chapters (saved on your memory card: it stays after setting it back to 0)
-         update_check 1: say when a newer version is out (see Updates), 0: never ask
+         update_check 1: say when a newer version is out (see Updates), 0: never ask (default here)
 [video]  fullscreen * 1 full screen, 0 a window
          resolution * native (your screen's size and shape), 77%, 67%, 59% or 50% of it (upscaled
                       with AMD FSR 1), or a 16:9, 16:10 or 4:3 size such as 1920x1080
