@@ -1315,6 +1315,22 @@ static void xr_input_poll(void)
     if (ls.x >  .45f) bits |= 0x0080; else if (ls.x < -.45f) bits |= 0x0040;
     if (ls.y >  .45f) bits |= 0x0010; else if (ls.y < -.45f) bits |= 0x0020;
 
+    /* VR ROOM: the game reads directions as its TV camera sees them; when that camera is on the
+       other side of the fight, swap them (render.c xr3d_room_flip). A change waits until no
+       direction is held (at most half a second), so a held move does not turn round */
+    extern int xr3d_room_flip;
+    int xr_room_active(void);
+    static int flip, flip_wait;
+    {
+        const int want = xr_room_active() ? xr3d_room_flip : 0;
+        if (want != flip && (!(bits & 0xf0) || ++flip_wait > 30))
+            flip = want, flip_wait = 0;
+        else if (want == flip)
+            flip_wait = 0;
+    }
+    if (flip & 1) bits = (bits & ~0xc0u) | ((bits & 0x40) << 1) | ((bits & 0x80) >> 1);
+    if (flip & 2) bits = (bits & ~0x30u) | ((bits & 0x10) << 1) | ((bits & 0x20) >> 1);
+
     const XrVector2f rs = xrin_vec2(XA_STICK_R);
     {   /* diag: report stick movement now and then (proves the vector2 actions are live) */
         static int nlog; static float plx, ply, prx, pry;
@@ -1328,7 +1344,7 @@ static void xr_input_poll(void)
     xr_in_buttons = bits;
 
 #define XRV_AXIS(v) ((v) >= .12f || (v) <= -.12f ? (int8_t)((v) > 1 ? 127 : (v) < -1 ? -127 : (v) * 127) : 0)
-    const int8_t ax = XRV_AXIS(ls.x), ay = XRV_AXIS(-ls.y);	/* Dreamcast analogue Y grows downward */
+    const int8_t ax = XRV_AXIS(flip & 1 ? -ls.x : ls.x), ay = XRV_AXIS(flip & 2 ? ls.y : -ls.y);	/* Dreamcast analogue Y grows downward */
     if (f->btn[0] != bits || f->ax[0] != ax || f->ay[0] != ay) {
         f->btn[0] = (uint16_t)bits; f->ax[0] = ax; f->ay[0] = ay;
         f->seq++;

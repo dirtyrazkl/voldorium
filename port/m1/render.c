@@ -5235,6 +5235,36 @@ static float xr3d_ground(const TaCtx *c)
 	return g;
 }
 
+/* VR ROOM controls (xr.c reads it): the game takes left/right and up/down as seen by its TV camera.
+   The room view stays put, so when that camera is on the other side of the fight, the pad would
+   act mirrored. Bit 0: swap left/right (P1's side on the TV picture differs from P1's side as seen
+   from the room view), bit 1: swap up/down (the TV camera looks the other way). M1_XR_ROOM_FLIP=0
+   off, 1 left/right only, 3 both (default) */
+int xr3d_room_flip;
+static void xr3d_room_flip_update(const double ps[3][4], float hx, float hz)
+{
+	static int mask = -1;
+	if (mask < 0)
+		mask = getenv("M1_XR_ROOM_FLIP") ? atoi(getenv("M1_XR_ROOM_FLIP")) & 3 : 3;
+	int f = xr3d_room_flip;
+	const float s1 = (float)(ps[1][3] / ps[1][2]), s2 = (float)(ps[2][3] / ps[2][2]);	/* TV screen x */
+	const float rx = cosf(xr3d_heading), rz = -sinf(xr3d_heading);	/* the room view's right */
+	const float side = (float)((ps[2][0] / ps[2][2] - ps[1][0] / ps[1][2]) * rx + (ps[2][1] / ps[2][2] - ps[1][1] / ps[1][2]) * rz);	/* > 0: P1 left in the room */
+	if (fabsf(s2 - s1) > 30 && fabsf(side) > 0.3f)
+		f = (f & ~1) | ((s1 < s2) != (side > 0));
+	const float hl = sqrtf(hx * hx + hz * hz);
+	if (hl > 1e-3f)
+	{
+		const float d = (hx * -sinf(xr3d_heading) + hz * -cosf(xr3d_heading)) / hl;	/* TV forward . room forward */
+		if (d < -0.3f) f |= 2;
+		else if (d > 0.3f) f &= ~2;
+	}
+	f &= mask;
+	if (f != xr3d_room_flip)
+		printf("xr3d: room controls %s left/right, %s up/down\n", f & 1 ? "swap" : "keep", f & 2 ? "swap" : "keep");
+	xr3d_room_flip = f;
+}
+
 static void xr3d_update_focus(const TaCtx *c)
 {
 	static int have;
@@ -5400,6 +5430,8 @@ static void xr3d_update_focus(const TaCtx *c)
 			}
 			else if (!xr3d_heading_set && hx * hx + hz * hz > 1e-4f)
 				xr3d_heading = atan2f(-hx, -hz), xr3d_heading_set = 1;	/* one fighter: the camera's */
+			if (xr3d_room && byplayer && xr3d_heading_set)
+				xr3d_room_flip_update(ps, hx, hz);
 			return;
 		}
 	}
@@ -6672,6 +6704,8 @@ static void xr3d_pass_(TaCtx *c, u32 bg, int rw, int rh)
 	const int world = xr3d_world_model(model);
 	memcpy(xr3d_model, model, sizeof(model));
 	memcpy(xr3d_pr, pr, sizeof(xr3d_pr));
+	if (!xr3d_room || !world || rd32(0x8c24a584) != 1)
+		xr3d_room_flip = 0;	/* menus and the other views: the pad as it is */
 	if (world && rd32(0x8c24a584) == 1)
 	{
 		xr3d_lockcheck(c);
