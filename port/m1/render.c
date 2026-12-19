@@ -131,6 +131,7 @@ static const TaVert *sf_v;	/* the vertices of the polygons state_for is given, 0
 static const TaCtx *sf_ctx;	/* their frame (VR backdrop layers) */
 struct TaCtx;
 static int xr3d_water_wall(const TaCtx *c, const TaPoly *p);
+static int xr3d_bc40_world(const TaCtx *c, const TaPoly *p);
 unsigned tex_get_hi(u32 tcw, u32 tsp, int *scale, int *edge, int text, int pictures);
 void tex_hi_reset(void);
 
@@ -139,14 +140,39 @@ static SDL_GLContext glc;
 static SDL_GameController *pads[2];	/* player 1 (with the keyboard), player 2 */
 static int enabled = -1;
 static GLuint prog, vao, vbo;
-static GLint u_tex, u_mode, u_flags, u_alpha_ref, u_target, u_xmap, u_umap, u_xoff, u_fog, u_fog_col, u_ymap, u_xzoom;
-static GLint u_fog_col_ram, u_fog_density, u_fog_tab;
-static GLint u_xr3d, u_xr_mvp, u_xr_proj;	/* VR eye pass (xr3d_pass) */
+/* the main program's uniform locations; the multiview eye pass (Quest) swaps in its own program and
+   locations (prog, UL) for the pass */
+typedef struct
+{
+	GLint tex, mode, flags, alpha_ref, target, xmap, umap, xoff, fog, fog_col, ymap, xzoom;
+	GLint fog_col_ram, fog_density, fog_tab;
+	GLint xr3d, xr_mvp, xr_proj;	/* VR eye pass (xr3d_pass) */
+} ULocs;
+static ULocs UL;
+#define u_tex UL.tex
+#define u_mode UL.mode
+#define u_flags UL.flags
+#define u_alpha_ref UL.alpha_ref
+#define u_target UL.target
+#define u_xmap UL.xmap
+#define u_umap UL.umap
+#define u_xoff UL.xoff
+#define u_fog UL.fog
+#define u_fog_col UL.fog_col
+#define u_ymap UL.ymap
+#define u_xzoom UL.xzoom
+#define u_fog_col_ram UL.fog_col_ram
+#define u_fog_density UL.fog_density
+#define u_fog_tab UL.fog_tab
+#define u_xr3d UL.xr3d
+#define u_xr_mvp UL.xr_mvp
+#define u_xr_proj UL.xr_proj
 static int xr3d_on;
 static int xr3d_hide_stage;
 static int xr3d_room;	/* VR ROOM (xr.c xr_room_active): fighters and weapons only */
 static int xr3d_hud;	/* drawing the HUD picture: the game's 2D layer only (xr3d_hud_draw) */
 #define XR3D_ROOMFLOOR_OWNER 0x00f1004fu
+#define XR3D_ROOMSTAGE_OWNER 0x00f10057u	/* VR ROOM: the arena's floor shown (xr3d_room_stage_add) */
 static float xr3d_surf_h;	/* the lava/water fill's height (stage y), set by xr3d_fill_add */
 static u32 xr3d_surf_stage = ~0u;	/* its stage, ~0 = none */
 static void xr3d_to_stage(const TaVert *t, float o[3]);
@@ -1558,6 +1584,7 @@ static void draw_strip(const TaCtx *c, const TaPoly *p)
    fight frame (issue #19: frames over 17.5 ms went from 34% to 3%). Draws wait in a batch until
    the state changes; one glMultiDrawArrays per batch made no difference on the Deck and was
    slower on NVIDIA's Windows driver, so a batch is separate glDrawArrays. */
+int xr3d_aniso = 8;	/* VR eyes: texture anisotropy (xr.c speed test M1_XR_BENCH lowers it) */
 typedef struct
 {
 	GLenum depth_func;
@@ -1680,7 +1707,8 @@ static void state_for(const TaPoly *p, int list, PolyState *s)
 	static int fillback = -1;
 	if (fillback < 0)
 		fillback = getenv("M1_XR_FILLBACK") ? atoi(getenv("M1_XR_FILLBACK")) : 1;
-	s->holeonly = !xr3d_on ? 0 : fillback && p->owner == XR3D_FILL_OWNER ? 2 : p->owner == 0x8c03bc40u && xr3d_skylayer() ? (sf_ctx && xr3d_water_wall(sf_ctx, p) ? 4 : 3) : 1;
+	const int bc40_world = xr3d_on && p->owner == 0x8c03bc40u && sf_ctx && xr3d_bc40_world(sf_ctx, p);
+	s->holeonly = !xr3d_on ? 0 : fillback && p->owner == XR3D_FILL_OWNER ? 2 : p->owner == 0x8c03bc40u && !bc40_world && xr3d_skylayer() ? (sf_ctx && xr3d_water_wall(sf_ctx, p) ? 4 : 3) : 1;
 	if (s->holeonly == 2 || s->holeonly == 4)
 		s->depth_func = GL_LEQUAL, s->depth_mask = 0;
 	else if (s->holeonly == 3)
@@ -1691,7 +1719,7 @@ static void state_for(const TaPoly *p, int list, PolyState *s)
 	static int skydepth = -1;
 	if (skydepth < 0)
 		skydepth = getenv("M1_XR_SKYDEPTH") ? atoi(getenv("M1_XR_SKYDEPTH")) : 0;
-	if (xr3d_on && !skydepth && p->owner == 0x8c03bc40u)
+	if (xr3d_on && !skydepth && p->owner == 0x8c03bc40u && !bc40_world)
 		s->depth_mask = 0;	/* (the sky layer below sets its own) */
 	/* ISP culling mode (28-27): 2 and 3 cull one winding (the game relies on it for polygons
 	   with vertices behind the camera); 1 (cull if small) is not modelled */
@@ -1792,7 +1820,7 @@ static void state_for(const TaPoly *p, int list, PolyState *s)
 	s->filt = filt;
 	s->minf = filt, s->aniso = 1;
 	if (xr3d_on && filt == GL_LINEAR && tex_has_mips(s->tex))
-		s->minf = GL_LINEAR_MIPMAP_LINEAR, s->aniso = 8;
+		s->minf = GL_LINEAR_MIPMAP_LINEAR, s->aniso = xr3d_aniso;
 	s->wrap_s = ((tsp >> 16) & 1) ? GL_CLAMP_TO_EDGE : ((tsp >> 18) & 1) ? GL_MIRRORED_REPEAT : GL_REPEAT;
 	s->wrap_t = ((tsp >> 15) & 1) ? GL_CLAMP_TO_EDGE : ((tsp >> 17) & 1) ? GL_MIRRORED_REPEAT : GL_REPEAT;
 	if (hb)
@@ -3543,6 +3571,7 @@ static int flat_near(const TaCtx *c, const TaPoly *p)
 /* VR world placement for this frame (xr3d_pass): model (camera space -> room-aligned stage),
    the game's projection, and the point the scene is centred on */
 static float xr3d_model[16], xr3d_pr[4], xr3d_focus[2];
+static u64 xr3d_seq_until;	/* M1_XR_SEQ=auto: preview pictures every frame until this render */
 static float xr3d_mr_radius = -1;	/* MR: scenery farther than this from the focus is left out (m) */
 
 /* a vertex to the room-aligned stage: un-project, then xr3d_model */
@@ -3580,6 +3609,27 @@ static int xr3d_water_poly(const TaCtx *c, const TaPoly *p)
 			return 0;
 	}
 	return 1;
+}
+
+/* VR eyes: a backdrop (0x8C03BC40) polygon that is real architecture, not the panorama: every
+   corner within 300 m of the game camera (the panorama sits 1-3 km out) and not the flat water
+   below the camera. Some stages draw buildings through the backdrop drawer (stage 8: the arches
+   overhead, 8-12 m up); pinned behind everything as sky, the walls behind them showed through.
+   Such polygons are drawn as ordinary geometry. M1_XR_BC40WORLD=0: all backdrop is sky (old) */
+static int xr3d_bc40_world(const TaCtx *c, const TaPoly *p)
+{
+	static int on = -1;
+	if (on < 0)
+		on = getenv("M1_XR_BC40WORLD") ? atoi(getenv("M1_XR_BC40WORLD")) : 1;
+	if (!on || p->count < 3)
+		return 0;
+	for (u32 k = 0; k < p->count; k++)
+	{
+		const float iw = fabsf(c->v[p->first + k].z);
+		if (!(iw > 1.0f / 300 && iw < 1e20f))
+			return 0;
+	}
+	return !xr3d_water_poly(c, p);
 }
 
 static int xr3d_mr_far(const TaCtx *c, const TaPoly *p)
@@ -3671,7 +3721,7 @@ static int xr3d_owner_skip(const TaCtx *c, const TaPoly *p)
 	if (hide_tcw && (p->tcw & 0x1fffffu) == (hide_tcw & 0x1fffffu))
 		return 1;
 	if (xr3d_room)	/* VR ROOM: the fighters and their weapons, nothing else (+ the shadow floor) */
-		return o != 0x8c03cf60u && o != 0x8c03d720u && o != XR3D_ROOMFLOOR_OWNER;
+		return o != 0x8c03cf60u && o != 0x8c03d720u && o != XR3D_ROOMFLOOR_OWNER && o != XR3D_ROOMSTAGE_OWNER;
 	if (o == 0x8c03cf60u || o == 0x8c03d720u || o == 0x00f111edu)	/* + the lava/water hole fill */
 		return 0;
 	/* stage polygons the game cut at its camera's near plane: the cut corners (within 1 m of
@@ -3819,6 +3869,36 @@ static void draw_lists(TaCtx *c)
 				continue;	/* a replaced background's own pieces */
 			if (xr3d_hud && (p->cls == 0 || p->cls == M1_2D_SCREEN))
 				continue;	/* the HUD picture: HUD, texts, tiles; not 3D, not full-screen pictures */
+			static int skiplog = -1;
+			if (skiplog < 0)
+				skiplog = getenv("M1_XR_SKIPLOG") ? atoi(getenv("M1_XR_SKIPLOG")) : 0;
+			if (xr3d_on && skiplog && p->owner && rd32(0x8c24a584) == 1)
+			{	/* tests: 3D-owned polygons the eyes leave out, by reason (2D class, flat card, owner rule) */
+				static u32 own[32], why[32][3], n_own;
+				static u64 next_log;
+				const int r = p->cls != 0 ? 0 : flat_near(c, p) ? 1 : xr3d_owner_skip(c, p) ? 2 : -1;
+				if (r >= 0)
+				{
+					u32 k;
+					for (k = 0; k < n_own && own[k] != p->owner; k++)
+						;
+					if (k == n_own && n_own < 32)
+						own[n_own++] = p->owner;
+					if (k < 32)
+						why[k][r]++;
+					if (r == 1 && skiplog == 2)
+						printf("skip flat owner %08x cls %u count %u 1/w %.4f (%.2f m) x %.0f y %.0f\n", p->owner, p->cls, p->count, c->v[p->first].z, 1 / c->v[p->first].z, c->v[p->first].x, c->v[p->first].y);
+				}
+				if (rendered >= next_log && n_own)
+				{
+					next_log = rendered + 600;
+					printf("xr3d: eyes leave out (2D class / flat card / owner rule):");
+					for (u32 k = 0; k < n_own; k++)
+						printf(" %08x %u/%u/%u", own[k], why[k][0], why[k][1], why[k][2]);
+					printf("\n");
+					memset(why, 0, sizeof(why)), n_own = 0;
+				}
+			}
 			if (xr3d_on && (p->cls != 0 || flat_near(c, p) || xr3d_owner_skip(c, p) || (xr3d_only_drawer >= 0 && p->stage != xr3d_only_drawer) || (xr3d_only_owner != ~0u && p->owner != xr3d_only_owner)))
 				continue;	/* VR eye: 2D (HUD, menus) is on the flat panel instead */
 			xr3d_clipcut = xr3d_on && (p->owner == 0x8c03ae6eu || p->owner == 0x8c03bc40u);
@@ -5057,11 +5137,12 @@ static void xr3d_cache_add(TaCtx *c)
 	xrc_matched = 0, xrc_shift = 0;
 }
 
+static int xr3d_views = 1;	/* matrices in the eye pass: 2 = multiview (both eyes at once) */
 static void xr3d_draw_view(TaCtx *c, u32 bg, const float mvp[16], const float pr[4], int mr)
 {
 	glUseProgram(prog);
 	glUniform1i(u_xr3d, 1);
-	glUniformMatrix4fv(u_xr_mvp, 1, GL_FALSE, mvp);
+	glUniformMatrix4fv(u_xr_mvp, xr3d_views, GL_FALSE, mvp);
 	glUniform4f(u_xr_proj, pr[0], pr[1], pr[2], pr[3]);
 	glDisable(GL_SCISSOR_TEST);
 	if (mr)
@@ -5190,6 +5271,7 @@ static void xr3d_update_focus(const TaCtx *c)
 		enum { MAXP = 8192 };
 		static float px[MAXP], pz[MAXP];
 		int np = 0;
+		double ps[3][4] = { { 0 } };	/* per player (TaPoly.player 1/2): stage x, z, count; screen x */
 		for (u32 i = 0; i < c->np && np < MAXP; i++)
 		{
 			const TaPoly *p = &c->p[i];
@@ -5203,6 +5285,8 @@ static void xr3d_update_focus(const TaCtx *c)
 				float w[3];
 				xr3d_to_stage(t, w);
 				px[np] = w[0], pz[np] = w[2], np++;
+				if (p->player == 1 || p->player == 2)
+					ps[p->player][0] += w[0], ps[p->player][1] += w[2], ps[p->player][2] += 1, ps[p->player][3] += t->x;
 			}
 		}
 		if (np >= 30)
@@ -5237,17 +5321,62 @@ static void xr3d_update_focus(const TaCtx *c)
 					if (s[g][2] > 0)
 						A[g][0] = (float)(s[g][0] / s[g][2]), A[g][1] = (float)(s[g][1] / s[g][2]);
 			}
+			/* P1 on the left, P2 on the right (M1_XR_P1LEFT=0: old, the TV camera's side): with both
+			   players' corners known (TaPoly.player), A[0] = P2, A[1] = P1, and the view across their
+			   line is chosen so that P2 is on the right */
+			static int p1left = -1;
+			if (p1left < 0)
+				p1left = getenv("M1_XR_P1LEFT") ? atoi(getenv("M1_XR_P1LEFT")) : 1;
+			const int byplayer = p1left && ps[1][2] >= 15 && ps[2][2] >= 15;
+			int reset = 0;	/* a round starts: both fighters jump back to their places */
+			{
+				static int had;
+				static float last[3][2];
+				if (byplayer)
+				{
+					float q[3][2];
+					for (int g = 1; g <= 2; g++)
+						q[g][0] = (float)(ps[g][0] / ps[g][2]), q[g][1] = (float)(ps[g][1] / ps[g][2]);
+					if (!had)
+						reset = 1;	/* both in sight again (after an intro / a winner pose) */
+					else
+					{
+						int jumped = 0;
+						for (int g = 1; g <= 2; g++)
+							jumped += (q[g][0] - last[g][0]) * (q[g][0] - last[g][0]) + (q[g][1] - last[g][1]) * (q[g][1] - last[g][1]) > 1.5f * 1.5f;
+						reset = jumped == 2;
+					}
+					for (int g = 1; g <= 2; g++)
+					{
+						last[g][0] = q[g][0], last[g][1] = q[g][1];
+						A[2 - g][0] = q[g][0], A[2 - g][1] = q[g][1];	/* g 1 -> A[1], g 2 -> A[0] */
+					}
+				}
+				had = byplayer;
+				if (byplayer && getenv("M1_XR_SIDELOG") && rendered % 60 == 0)
+					printf("xr3d: sides render %llu P1 screen x %.0f P2 %.0f, heading %.0f deg\n", (unsigned long long)rendered, ps[1][3] / ps[1][2], ps[2][3] / ps[2][2], xr3d_heading * 57.29578f);
+				if (reset && (getenv("M1_XR_SEQ") || getenv("M1_XR_SIDELOG")))
+					printf("xr3d: round start? render %llu P1 %.2f %.2f (screen x %.0f) P2 %.2f %.2f (screen x %.0f)\n", (unsigned long long)rendered,
+						A[1][0], A[1][1], ps[1][3] / ps[1][2], A[0][0], A[0][1], ps[2][3] / ps[2][2]);
+			}
 			const float lx = A[1][0] - A[0][0], lz = A[1][1] - A[0][1], len = sqrtf(lx * lx + lz * lz);
+			if (getenv("M1_XR_SEQ") && rendered < xr3d_seq_until)
+				printf("xr3d: seq render %llu fighters at %.2f %.2f and %.2f %.2f (stage x z)\n", (unsigned long long)rendered, A[0][0], A[0][1], A[1][0], A[1][1]);
 			static int fhave;
 			static float ffx, ffz;
 			const float midx = (A[0][0] + A[1][0]) / 2, midz = (A[0][1] + A[1][1]) / 2;
-			if (!fhave || (midx - ffx) * (midx - ffx) + (midz - ffz) * (midz - ffz) > 25)
+			if (!fhave || (midx - ffx) * (midx - ffx) + (midz - ffz) * (midz - ffz) > 25 || (reset && xr3d_room))
 				ffx = midx, ffz = midz, fhave = 1;	/* a cut (intro: the other fighter) */
 			else
-			{	/* dead zone: follow only the part of the drift beyond 1 m, gently */
+			{	/* dead zone: follow only the part of the drift beyond 1 m, gently. VR ROOM: the fight is
+				   in the real room, so the stage stays put: 2.5 m (M1_XR_ROOM_DEADZONE), very slowly */
+				static float room_dz = -1;
+				if (room_dz < 0)
+					room_dz = getenv("M1_XR_ROOM_DEADZONE") ? (float)atof(getenv("M1_XR_ROOM_DEADZONE")) : 2.5f;
+				const float dz = xr3d_room ? room_dz : 1.0f, gain = xr3d_room ? 0.01f : 0.05f;
 				const float ex = midx - ffx, ez = midz - ffz, el = sqrtf(ex * ex + ez * ez);
-				if (el > 1.0f)
-					ffx += ex * (1 - 1.0f / el) * 0.05f, ffz += ez * (1 - 1.0f / el) * 0.05f;
+				if (el > dz)
+					ffx += ex * (1 - dz / el) * gain, ffz += ez * (1 - dz / el) * gain;
 			}
 			const float dx2 = ffx - xr3d_focus[0], dz2 = ffz - xr3d_focus[1];
 			const int cut2 = !have || dx2 * dx2 + dz2 * dz2 > 25;
@@ -5258,15 +5387,15 @@ static void xr3d_update_focus(const TaCtx *c)
 			if (len > 1.2f)
 			{
 				float fwx = -lz / len, fwz = lx / len;
-				if (fwx * hx + fwz * hz < 0)
-					fwx = -fwx, fwz = -fwz;
+				if (!byplayer && fwx * hx + fwz * hz < 0)
+					fwx = -fwx, fwz = -fwz;	/* players unknown: the TV camera's side */
 				const float a2 = atan2f(-fwx, -fwz);
 				float d = a2 - xr3d_heading;
 				while (d > 3.14159265f) d -= 6.2831853f;
 				while (d < -3.14159265f) d += 6.2831853f;
-				if (!xr3d_heading_set || (cut2 && fabsf(d) > 0.5f))
+				if (!xr3d_heading_set || (cut2 && fabsf(d) > 0.5f) || (reset && fabsf(d) > 0.05f))
 					xr3d_heading = a2, xr3d_heading_set = 1;
-				else if (fabsf(d) > 0.15f)	/* small wobbles: ignored */
+				else if (fabsf(d) > 0.15f && !xr3d_room)	/* small wobbles: ignored; VR ROOM: the stage never turns in a round */
 					xr3d_heading += d * 0.015f;
 			}
 			else if (!xr3d_heading_set && hx * hx + hz * hz > 1e-4f)
@@ -5295,6 +5424,443 @@ static void xr3d_update_focus(const TaCtx *c)
 	}
 }
 
+
+/* World-lock check (fights): in stage space the arena floor (owner 0x8C03B4E0) must lie level and
+   stand still while the game camera moves. Every 300 frames: its tilt (degrees from level) and how
+   far the same floor corners moved between frames (m), mean / max. */
+/* tests (M1_XR_LOCKCHECK=1, also on with M1_CAMLOG / M1_XR_SEQ / M1_XR_NEARLOG / M1_XR_LOCKSEARCH):
+   how well the world lock holds - floor tilt and drift, the fighters' middle per frame with the
+   game camera still / moving, foot vs floor depth, which frame's camera fits */
+static void xr3d_lockcheck(const TaCtx *c)
+{
+	static int on = -1;
+	if (on < 0)
+		on = getenv("M1_XR_LOCKCHECK") || getenv("M1_CAMLOG") || getenv("M1_XR_SEQ") || getenv("M1_XR_NEARLOG") || getenv("M1_XR_LOCKSEARCH");
+	if (!on)
+		return;
+	enum { K = 4096 };
+	static u32 key[K];
+	static float pos[K][3];
+	static double tsum, msum;
+	static float tmax, mmax;
+	static u32 nt, nm, frames;
+	double nx = 0, ny = 0, nz = 0;
+	u32 k = 0;
+	const double msum0 = msum;
+	const u32 nm0 = nm;
+	for (u32 i = 0; i < c->np && k < K; i++)
+	{
+		const TaPoly *p = &c->p[i];
+		if (p->owner != 0x8c03b4e0u || p->cls || p->count < 3)
+			continue;
+		const TaVert *v = &c->v[p->first];
+		int ok = 1;
+		for (u32 j = 0; j < p->count; j++)
+			if (!(v[j].z > 1e-7f && v[j].z < 1e20f))
+				ok = 0;
+		if (!ok)
+			continue;
+		for (u32 j = 0; j + 2 < p->count; j++)
+		{
+			float a[3], b[3], d[3];
+			xr3d_to_stage(&v[j], a), xr3d_to_stage(&v[j + 1], b), xr3d_to_stage(&v[j + 2], d);
+			const float u[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, w[3] = { d[0] - a[0], d[1] - a[1], d[2] - a[2] };
+			float n[3] = { u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0] };
+			if (n[1] < 0)
+				n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
+			nx += n[0], ny += n[1], nz += n[2];
+		}
+		/* the polygon's first corner, matched by texture + uv at the same index in the last frame */
+		u32 h = p->tcw * 2654435761u;
+		memcpy(&h, &v[0].u, 4), h ^= p->tcw;
+		u32 hv;
+		memcpy(&hv, &v[0].v, 4);
+		h = h * 31u + hv;
+		float q[3];
+		xr3d_to_stage(&v[0], q);
+		if (key[k] == h && h)
+		{
+			const float d = sqrtf((q[0] - pos[k][0]) * (q[0] - pos[k][0]) + (q[1] - pos[k][1]) * (q[1] - pos[k][1]) + (q[2] - pos[k][2]) * (q[2] - pos[k][2]));
+			if (d < 5)
+				msum += d, nm++, mmax = d > mmax ? d : mmax;
+		}
+		key[k] = h, memcpy(pos[k], q, sizeof(q));
+		k++;
+	}
+	const double nl = sqrt(nx * nx + ny * ny + nz * nz);
+	if (nl > 0)
+	{
+		const float t = (float)(acos(ny / nl) * 57.29578);
+		tsum += t, nt++, tmax = t > tmax ? t : tmax;
+	}
+	/* M1_XR_LOCKSEARCH=1: the floor's tilt for focal scales x, y 0.70..1.30 (which projection fits) */
+	static int search = -1;
+	if (search < 0)
+		search = getenv("M1_XR_LOCKSEARCH") != 0;
+	static double gsum[13][13];
+	if (search)
+	{
+		const float keep2 = xr3d_pr[2], keep3 = xr3d_pr[3];
+		for (int a = 0; a < 13; a++)
+			for (int b = 0; b < 13; b++)
+			{
+				xr3d_pr[2] = keep2 * (0.70f + 0.05f * a), xr3d_pr[3] = keep3 * (0.70f + 0.05f * b);
+				double mx = 0, my = 0, mz = 0;
+				for (u32 i = 0; i < c->np; i++)
+				{
+					const TaPoly *p = &c->p[i];
+					if (p->owner != 0x8c03b4e0u || p->cls || p->count < 3)
+						continue;
+					const TaVert *v = &c->v[p->first];
+					int ok = 1;
+					for (u32 j = 0; j < p->count; j++)
+						if (!(v[j].z > 1e-7f && v[j].z < 1e20f))
+							ok = 0;
+					for (u32 j = 0; ok && j + 2 < p->count; j++)
+					{
+						float A[3], B[3], D[3];
+						xr3d_to_stage(&v[j], A), xr3d_to_stage(&v[j + 1], B), xr3d_to_stage(&v[j + 2], D);
+						const float u[3] = { B[0] - A[0], B[1] - A[1], B[2] - A[2] }, w[3] = { D[0] - A[0], D[1] - A[1], D[2] - A[2] };
+						float n[3] = { u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0] };
+						if (n[1] < 0)
+							n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
+						mx += n[0], my += n[1], mz += n[2];
+					}
+				}
+				const double l = sqrt(mx * mx + my * my + mz * mz);
+				gsum[a][b] += l > 0 ? acos(my / l) * 57.29578 : 0;
+			}
+		xr3d_pr[2] = keep2, xr3d_pr[3] = keep3;
+		if ((frames + 1) % 300 == 0)
+		{
+			int ba = 0, bb = 0;
+			for (int a = 0; a < 13; a++)
+				for (int b = 0; b < 13; b++)
+					if (gsum[a][b] < gsum[ba][bb])
+						ba = a, bb = b;
+			printf("xr3d: lock search: best focal scale x %.2f y %.2f: mean tilt %.2f deg (as read: %.2f; f %.1f / %.1f)\n",
+				   0.70f + 0.05f * ba, 0.70f + 0.05f * bb, gsum[ba][bb] / 300, gsum[6][6] / 300, keep2, keep3);
+			memset(gsum, 0, sizeof(gsum));
+		}
+	}
+	/* fighters: the mean of their corners in stage space should move smoothly (people move < ~10 cm a
+	   frame) however the game camera moves. Split by the camera's own motion this frame. */
+	{
+		double fx = 0, fy = 0, fz = 0, gx = 0, gy = 0, gz = 0;
+		u32 fn = 0;
+		static float prev_model[16];
+		static int prev_ok;
+		for (u32 i = 0; i < c->np; i++)
+		{
+			const TaPoly *p = &c->p[i];
+			if (p->owner != 0x8c03cf60u || p->cls)
+				continue;
+			for (u32 j = 0; j < p->count; j++)
+			{
+				const TaVert *t = &c->v[p->first + j];
+				if (!(t->z > 1e-7f && t->z < 1e20f))
+					continue;
+				float q[3];
+				xr3d_to_stage(t, q);
+				fx += q[0], fy += q[1], fz += q[2], fn++;
+				if (prev_ok)
+				{	/* the same corner with last frame's camera */
+					float keep[16];
+					memcpy(keep, xr3d_model, sizeof(keep));
+					memcpy(xr3d_model, prev_model, sizeof(keep));
+					xr3d_to_stage(t, q);
+					memcpy(xr3d_model, keep, sizeof(keep));
+					gx += q[0], gy += q[1], gz += q[2];
+				}
+			}
+		}
+		/* the game camera in the stage: model applied to the eye point (0,0,0) and its forward */
+		const float cp[3] = { xr3d_model[12], xr3d_model[13], xr3d_model[14] }, cf[3] = { -xr3d_model[8], -xr3d_model[9], -xr3d_model[10] };
+		static float lf[3], lcp[3], lcf[3], lg[3];
+		static double gmove;
+		static u32 ngmove;
+		int cam_moving_now = 0;
+		static int have;
+		static double jstill, jmove;
+		static float jmax_still, jmax_move;
+		static u32 nstill, nmove;
+		if (fn > 30)
+		{
+			const float f[3] = { (float)(fx / fn), (float)(fy / fn), (float)(fz / fn) };
+			if (have)
+			{
+				const float j = sqrtf((f[0] - lf[0]) * (f[0] - lf[0]) + (f[1] - lf[1]) * (f[1] - lf[1]) + (f[2] - lf[2]) * (f[2] - lf[2]));
+				const float cm = sqrtf((cp[0] - lcp[0]) * (cp[0] - lcp[0]) + (cp[1] - lcp[1]) * (cp[1] - lcp[1]) + (cp[2] - lcp[2]) * (cp[2] - lcp[2]));
+				const float dot = cf[0] * lcf[0] + cf[1] * lcf[1] + cf[2] * lcf[2];
+				const float ca = acosf(dot > 1 ? 1 : dot < -1 ? -1 : dot) * 57.29578f;
+				if (cm > 5 || ca > 30)
+					;	/* a cut */
+				else if (cm > 0.05f || ca > 1.0f)
+				{
+					cam_moving_now = 1;
+					{
+						static int events;
+						if (getenv("M1_XR_SEQ") && !strcmp(getenv("M1_XR_SEQ"), "auto") && j > 0.2f && rendered > xr3d_seq_until + 60 && events < 4)
+							xr3d_seq_until = rendered + 14, events++;
+					}
+					if (getenv("M1_XR_SEQ"))
+						printf("xr3d: seq render %llu camera moved %.2f m %.1f deg, fighters' middle %.3f m\n", (unsigned long long)rendered, cm, ca, j);
+					jmove += j, nmove++, jmax_move = j > jmax_move ? j : jmax_move;
+					if (prev_ok)
+					{
+						const float g[3] = { (float)(gx / fn), (float)(gy / fn), (float)(gz / fn) };
+						gmove += sqrtf((g[0] - lg[0]) * (g[0] - lg[0]) + (g[1] - lg[1]) * (g[1] - lg[1]) + (g[2] - lg[2]) * (g[2] - lg[2])), ngmove++;
+					}
+				}
+				else
+					jstill += j, nstill++, jmax_still = j > jmax_still ? j : jmax_still;
+			}
+			memcpy(lf, f, sizeof(f)), have = 1;
+			if (prev_ok)
+				lg[0] = (float)(gx / fn), lg[1] = (float)(gy / fn), lg[2] = (float)(gz / fn);
+		}
+		memcpy(lcp, cp, sizeof(cp)), memcpy(lcf, cf, sizeof(cf));
+		memcpy(prev_model, xr3d_model, sizeof(prev_model)), prev_ok = 1;
+		/* M1_XR_LOCKSEARCH=2: which depth scale (zs) and focal scale (fs) for the fighters' corners
+		   makes them move least on frames where the camera moves */
+		{	/* foot test: the lowest fighter corner on screen vs the floor's 1/w at that pixel */
+			float bx = 0, by = -1e9f, bz = 0;
+			for (u32 i = 0; i < c->np; i++)
+			{
+				const TaPoly *p = &c->p[i];
+				if (p->owner != 0x8c03cf60u || p->cls)
+					continue;
+				for (u32 j = 0; j < p->count; j++)
+				{
+					const TaVert *t = &c->v[p->first + j];
+					if (t->z > 1e-7f && t->z < 1e20f && t->y > by && t->y < 470 && t->x > 10 && t->x < 630)
+						bx = t->x, by = t->y, bz = t->z;
+				}
+			}
+			float fz = 0;
+			int found = 0;
+			for (u32 i = 0; i < c->np && !found && by > -1e8f; i++)
+			{
+				const TaPoly *p = &c->p[i];
+				if (p->owner != 0x8c03b4e0u || p->cls || p->count < 3)
+					continue;
+				for (u32 j = 2; j < p->count && !found; j++)
+				{
+					const TaVert *a = &c->v[p->first + j - 2], *b = &c->v[p->first + j - 1], *d = &c->v[p->first + j];
+					if (!(a->z > 0 && b->z > 0 && d->z > 0))
+						continue;
+					const float den = (b->y - d->y) * (a->x - d->x) + (d->x - b->x) * (a->y - d->y);
+					if (fabsf(den) < 1e-6f)
+						continue;
+					const float l1 = ((b->y - d->y) * (bx - d->x) + (d->x - b->x) * (by - d->y)) / den;
+					const float l2 = ((d->y - a->y) * (bx - d->x) + (a->x - d->x) * (by - d->y)) / den;
+					const float l3 = 1 - l1 - l2;
+					if (l1 >= 0 && l2 >= 0 && l3 >= 0)
+						fz = l1 * a->z + l2 * b->z + l3 * d->z, found = 1;
+				}
+			}
+			static double rs, rs2;
+			static u32 rn;
+			if (found)
+			{
+				const double r = bz / fz;
+				rs += r, rs2 += r * r, rn++;
+				if (getenv("M1_CAMLOG"))
+					printf("foot %.1f %.1f fighter 1/w %.4f floor %.4f ratio %.3f (fighter %.2f m, floor %.2f m)\n", bx, by, bz, fz, r, 1 / bz, 1 / fz);
+			}
+			if ((frames + 1) % 300 == 0 && rn)
+			{
+				const double m = rs / rn;
+				printf("xr3d: lock check: fighter foot 1/w / floor 1/w at that pixel: mean %.3f sd %.3f (%u frames)\n", m, sqrt(fmax(0, rs2 / rn - m * m)), rn);
+				rs = rs2 = 0, rn = 0;
+			}
+		}
+		if (getenv("M1_XR_NEARLOG"))
+		{	/* tests: scenery polygons by their nearest corner to the game camera (and behind it) */
+			static u32 h[8], behind, frames_n;
+			for (u32 i = 0; i < c->np; i++)
+			{
+				const TaPoly *p = &c->p[i];
+				if (p->cls || p->owner == 0x8c03cf60u || p->owner == 0x8c03d720u || !p->owner)
+					continue;
+				float zmin = 1e30f;
+				int neg = 0;
+				for (u32 j = 0; j < p->count; j++)
+				{
+					const float iw = c->v[p->first + j].z;
+					if (iw < 0)
+						neg = 1;
+					else if (iw > 0 && 1 / iw < zmin)
+						zmin = 1 / iw;
+				}
+				if (neg)
+					behind++;
+				else
+					h[zmin < 0.25f ? 0 : zmin < 0.5f ? 1 : zmin < 1 ? 2 : zmin < 2 ? 3 : zmin < 4 ? 4 : zmin < 8 ? 5 : zmin < 16 ? 6 : 7]++;
+			}
+			if (++frames_n % 300 == 0)
+			{
+				printf("xr3d: scenery by nearest corner (<0.25 <0.5 <1 <2 <4 <8 <16 m, more; behind the camera): %u %u %u %u %u %u %u %u; %u\n",
+					   h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], behind);
+				memset(h, 0, sizeof(h)), behind = 0;
+			}
+		}
+		if (getenv("M1_CAMLOG") && fn > 30)
+		{	/* raw: fighters' camera-space middle (screen x right, y down, z = 1/(1/w)) and the camera matrix */
+			double ax = 0, ay = 0, az = 0;
+			u32 m = 0;
+			for (u32 i = 0; i < c->np; i++)
+			{
+				const TaPoly *p = &c->p[i];
+				if (p->owner != 0x8c03cf60u || p->cls)
+					continue;
+				for (u32 j = 0; j < p->count; j++)
+				{
+					const TaVert *t = &c->v[p->first + j];
+					if (!(t->z > 1e-7f && t->z < 1e20f))
+						continue;
+					const float Z = 1 / t->z;
+					ax += (t->x - xr3d_pr[0]) * Z / xr3d_pr[2], ay += (t->y - xr3d_pr[1]) * Z / xr3d_pr[3], az += Z, m++;
+				}
+			}
+			printf("camv %llu %.5f %.5f %.5f", (unsigned long long)rendered, ax / m, ay / m, az / m);
+			for (int i = 0; i < 16; i++)
+				printf(" %.6f", c->cam[i]);
+			printf(" pr %.2f %.2f %.2f %.2f\n", xr3d_pr[0], xr3d_pr[1], xr3d_pr[2], xr3d_pr[3]);
+		}
+		if (getenv("M1_CAMLOG"))
+			printf("render %llu frame cam t %.3f %.3f %.3f moving %d floor corners moved %.3f m (%u) fighters' middle %.2f %.2f %.2f\n", (unsigned long long)rendered, c->cam[12], c->cam[13], c->cam[14], cam_moving_now,
+				   nm > nm0 ? (msum - msum0) / (nm - nm0) : -1, nm - nm0, fn ? fx / fn : 0, fn ? fy / fn : 0, fn ? fz / fn : 0);
+		static int fsearch = -1;
+		if (fsearch < 0)
+			fsearch = getenv("M1_XR_LOCKSEARCH") && atoi(getenv("M1_XR_LOCKSEARCH")) == 2;
+		if (fsearch && fn > 30)
+		{
+			enum { NZ = 13, NF = 9 };
+			static float last[NZ][NF][3];
+			static double acc[NZ][NF];
+			static int lhave;
+			const int moving = cam_moving_now;
+			for (int a = 0; a < NZ; a++)
+				for (int b = 0; b < NF; b++)
+				{
+					const float zs = powf(2.0f, (a - 6) / 4.0f), fs = 0.8f + 0.05f * b;
+					double sx2 = 0, sy2 = 0, sz2 = 0;
+					u32 m = 0;
+					for (u32 i = 0; i < c->np; i++)
+					{
+						const TaPoly *p = &c->p[i];
+						if (p->owner != 0x8c03cf60u || p->cls)
+							continue;
+						for (u32 j = 0; j < p->count; j++)
+						{
+							const TaVert *t = &c->v[p->first + j];
+							if (!(t->z > 1e-7f && t->z < 1e20f))
+								continue;
+							const float Z = zs / t->z;
+							const float v[3] = { (t->x - xr3d_pr[0]) * Z / (xr3d_pr[2] * fs), -(t->y - xr3d_pr[1]) * Z / (xr3d_pr[3] * fs), -Z };
+							const float *mm = xr3d_model;
+							sx2 += mm[0] * v[0] + mm[4] * v[1] + mm[8] * v[2] + mm[12];
+							sy2 += mm[1] * v[0] + mm[5] * v[1] + mm[9] * v[2] + mm[13];
+							sz2 += mm[2] * v[0] + mm[6] * v[1] + mm[10] * v[2] + mm[14];
+							m++;
+						}
+					}
+					const float q[3] = { (float)(sx2 / m), (float)(sy2 / m), (float)(sz2 / m) };
+					if (lhave && moving)
+						acc[a][b] += sqrtf((q[0] - last[a][b][0]) * (q[0] - last[a][b][0]) + (q[1] - last[a][b][1]) * (q[1] - last[a][b][1]) + (q[2] - last[a][b][2]) * (q[2] - last[a][b][2]));
+					memcpy(last[a][b], q, sizeof(q));
+				}
+			lhave = 1;
+			if ((frames + 1) % 300 == 0)
+			{
+				int ba = 6, bb = 4;
+				for (int a = 0; a < NZ; a++)
+					for (int b = 0; b < NF; b++)
+						if (acc[a][b] < acc[ba][bb])
+							ba = a, bb = b;
+				printf("xr3d: lock search fighters: best depth scale %.2f focal scale %.2f: %.2f (as read %.2f; depth x0.5 %.2f, x2 %.2f)\n",
+					   powf(2.0f, (ba - 6) / 4.0f), 0.8f + 0.05f * bb, acc[ba][bb], acc[6][4], acc[2][4], acc[10][4]);
+				memset(acc, 0, sizeof(acc));
+			}
+		}
+		/* which frame's camera fits the fighters: s_k(N) = M(N+k) * v(N), k = -2..2 (v = the fighters'
+		   middle in camera space), per-frame jumps on camera-moving frames */
+		{
+			enum { R = 8 };
+			static float Mh[R][16], vh[R][3];
+			static int mov[R], okh[R];
+			static long fno;
+			static double kj[5];
+			static u32 kn;
+			const int slot = (int)(fno % R);
+			memcpy(Mh[slot], xr3d_model, sizeof(Mh[0]));
+			okh[slot] = 0;
+			if (fn > 30)
+			{
+				/* camera-space middle: un-project each corner and average */
+				double ax = 0, ay = 0, az = 0;
+				u32 m = 0;
+				for (u32 i = 0; i < c->np; i++)
+				{
+					const TaPoly *p = &c->p[i];
+					if (p->owner != 0x8c03cf60u || p->cls)
+						continue;
+					for (u32 j = 0; j < p->count; j++)
+					{
+						const TaVert *t = &c->v[p->first + j];
+						if (!(t->z > 1e-7f && t->z < 1e20f))
+							continue;
+						const float Z = 1 / t->z;
+						ax += (t->x - xr3d_pr[0]) * Z / xr3d_pr[2], ay += -(t->y - xr3d_pr[1]) * Z / xr3d_pr[3], az += -Z, m++;
+					}
+				}
+				vh[slot][0] = (float)(ax / m), vh[slot][1] = (float)(ay / m), vh[slot][2] = (float)(az / m), okh[slot] = 1;
+			}
+			mov[slot] = cam_moving_now;
+			/* evaluate frame N-2 against N-3 */
+			if (fno >= 6)
+			{
+				const int a = (int)((fno - 2) % R), b = (int)((fno - 3) % R);
+				if (okh[a] && okh[b] && mov[a])
+				{
+					for (int k = -2; k <= 2; k++)
+					{
+						const float *Ma = Mh[(fno - 2 + k + R) % R], *Mb = Mh[(fno - 3 + k + R) % R];
+						float sa[3], sb[3];
+						for (int i = 0; i < 3; i++)
+						{
+							sa[i] = Ma[i] * vh[a][0] + Ma[4 + i] * vh[a][1] + Ma[8 + i] * vh[a][2] + Ma[12 + i];
+							sb[i] = Mb[i] * vh[b][0] + Mb[4 + i] * vh[b][1] + Mb[8 + i] * vh[b][2] + Mb[12 + i];
+						}
+						kj[k + 2] += sqrtf((sa[0] - sb[0]) * (sa[0] - sb[0]) + (sa[1] - sb[1]) * (sa[1] - sb[1]) + (sa[2] - sb[2]) * (sa[2] - sb[2]));
+					}
+					kn++;
+				}
+			}
+			fno++;
+			if ((frames + 1) % 300 == 0 && kn)
+			{
+				printf("xr3d: lock check: fighters with the camera of frame N-2 %.3f, N-1 %.3f, N %.3f, N+1 %.3f, N+2 %.3f m per moving frame (%u)\n",
+					   kj[0] / kn, kj[1] / kn, kj[2] / kn, kj[3] / kn, kj[4] / kn, kn);
+				memset(kj, 0, sizeof(kj)), kn = 0;
+			}
+		}
+		if ((frames + 1) % 300 == 0)
+		{
+			printf("xr3d: lock check: fighters' middle moved per frame: camera still %.3f (max %.3f, %u frames), camera moving %.3f (max %.3f, %u frames) m; with last frame's camera %.3f\n",
+				   nstill ? jstill / nstill : 0, jmax_still, nstill, nmove ? jmove / nmove : 0, jmax_move, nmove, ngmove ? gmove / ngmove : 0);
+			gmove = 0, ngmove = 0;
+			jstill = jmove = 0, jmax_still = jmax_move = 0, nstill = nmove = 0;
+		}
+	}
+	if (++frames % 300 == 0)
+	{
+		printf("xr3d: lock check: floor tilt mean %.2f max %.2f deg; floor corners moved mean %.4f max %.3f m per frame (%u frames)\n",
+			   nt ? tsum / nt : 0, tmax, nm ? msum / nm : 0, mmax, nt);
+		tsum = msum = 0, tmax = mmax = 0, nt = nm = 0;
+	}
+}
 /* model := T(-focus) * model: the focus point onto the placement point (floor ahead) */
 static void xr3d_apply_focus(float model[16])
 {
@@ -5329,6 +5895,8 @@ static void xr3d_apply_focus(float model[16])
    (y up, looking down -z) into the game's (y down, looking down +z); A stands the stage's up
    axis (voted over the frames, from the camera's up) on the room's +y. Returns 0 when there
    is no usable camera (M1_XR_WORLD=0: never, the game camera stays at the head). */
+static const TaCtx *xr3d_cam_ctx;
+	/* the frame being drawn: its own camera (ta.c), not the newest */
 static int xr3d_world_model(float model[16])
 {
 	extern float m1_cam[16];
@@ -5339,7 +5907,29 @@ static int xr3d_world_model(float model[16])
 	if (!on || !m1_cam_seq)
 		return 0;
 	float C[16];
-	memcpy(C, m1_cam, sizeof(C));
+	/* the camera the frame's polygons were made with (M1_XR_CAMLATCH=0: the newest one, old) */
+	static int latch = -1;
+	if (latch < 0)
+		latch = getenv("M1_XR_CAMLATCH") ? atoi(getenv("M1_XR_CAMLATCH")) : 1;
+	const int own = latch && xr3d_cam_ctx && xr3d_cam_ctx->cam_seq;
+	memcpy(C, own ? xr3d_cam_ctx->cam : m1_cam, sizeof(C));
+	{
+		/* how often the newest camera is not the frame's own (a moving camera then shook the scene) */
+		static u32 n, differ;
+		static float maxd;
+		n++;
+		if (xr3d_cam_ctx && xr3d_cam_ctx->cam_seq && memcmp(xr3d_cam_ctx->cam, m1_cam, sizeof(C)))
+		{
+			differ++;
+			const float d = fabsf(xr3d_cam_ctx->cam[12] - m1_cam[12]) + fabsf(xr3d_cam_ctx->cam[13] - m1_cam[13]) + fabsf(xr3d_cam_ctx->cam[14] - m1_cam[14]);
+			maxd = d > maxd ? d : maxd;
+		}
+		if (n % 600 == 0)
+		{
+			printf("xr3d: frame camera vs newest: %u of 600 frames differ (largest move %.2f), using %s\n", differ, maxd, own ? "the frame's own" : "the newest");
+			differ = 0, maxd = 0;
+		}
+	}
 	/* translation in the last row instead (row-major): transpose */
 	const float tl = fabsf(C[12]) + fabsf(C[13]) + fabsf(C[14]), tr = fabsf(C[3]) + fabsf(C[7]) + fabsf(C[11]);
 	const int transposed = tr > tl;
@@ -5396,8 +5986,14 @@ static int xr3d_world_model(float model[16])
 	for (int i = 0; i < 3; i++)
 		for (int j = 0; j < 3; j++)
 			Ci[j * 4 + i] = R[j][i];
+	/* the game's matrix holds the camera's POSITION in its translation (v = R (w - p)), so
+	   world = R^T v + p (found 2026-12-18: the old R^T (v - t) slid the whole stage whenever the
+	   game camera moved). M1_XR_CAMPOS=0 = old. */
+	static int campos = -1;
+	if (campos < 0)
+		campos = getenv("M1_XR_CAMPOS") ? atoi(getenv("M1_XR_CAMPOS")) : 1;
 	for (int i = 0; i < 3; i++)
-		Ci[12 + i] = -(R[0][i] * t[0] + R[1][i] * t[1] + R[2][i] * t[2]);
+		Ci[12 + i] = campos ? C[12 + i] : -(R[0][i] * t[0] + R[1][i] * t[1] + R[2][i] * t[2]);
 	Ci[15] = 1;
 	F[0] = 1, F[5] = -1, F[10] = -1, F[15] = 1;
 	for (int i = 0; i < 3; i++)
@@ -5426,8 +6022,10 @@ static int xr3d_world_model(float model[16])
    a point 6 m ahead (xr3d_side_N.ppm, shows whether depth is right) */
 static int xr3d_hud_draw(TaCtx *c, int rw, int rh);
 static void xr3d_room_floor_add(TaCtx *c, float ground);
+static void xr3d_room_stage_add(TaCtx *c, float ground);
 static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 {
+	xr3d_cam_ctx = c;
 	static u64 next = 300;
 	static GLuint fbo, col, dep;
 	if (getenv("M1_XR_HUDSHOT") && rendered % 300 == 150 && rd32(0x8c24a584) == 1)
@@ -5445,7 +6043,16 @@ static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo);
 		glViewport(0, 0, rw, rh);
 	}
-	if (rendered < next)
+	/* M1_XR_SEQ=from,count (tests): the preview pictures on every frame of that stretch, to see motion */
+	static long seq_from = -2, seq_n;
+	if (seq_from == -2)
+	{
+		seq_from = -1;
+		if (getenv("M1_XR_SEQ"))
+			sscanf(getenv("M1_XR_SEQ"), "%ld,%ld", &seq_from, &seq_n);
+	}
+	const int in_seq = (seq_from >= 0 && (long)rendered >= seq_from && (long)rendered < seq_from + seq_n) || rendered < xr3d_seq_until;
+	if (rendered < next && !in_seq)
 	{
 		/* follow the focus every frame, as the headset does */
 		float pr[4], model[16];
@@ -5454,6 +6061,7 @@ static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 		{
 			memcpy(xr3d_model, model, sizeof(model));
 			memcpy(xr3d_pr, pr, sizeof(xr3d_pr));
+			xr3d_lockcheck(c);
 			xr3d_update_focus(c);
 			if (!getenv("M1_XR_ROOM"))
 			{	/* the world cache learns every frame, as in the headset */
@@ -5504,6 +6112,7 @@ static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 		memcpy(xr3d_pr, pr, sizeof(xr3d_pr));
 		if (rd32(0x8c24a584) == 1)
 		{
+			xr3d_lockcheck(c);
 			xr3d_update_focus(c);
 			xr3d_apply_focus(model);
 			printf("xr3d: focus %.2f %.2f\n", xr3d_focus[0], xr3d_focus[1]);
@@ -5514,7 +6123,11 @@ static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 	if (rd32(0x8c24a584) == 1 && !xr3d_room)
 		xr3d_fill_add(c), xr3d_cache_add(c), xr3d_lava_remap(c);	/* fill, world cache, lava map, as in the headset */
 	if (rd32(0x8c24a584) == 1 && xr3d_room)
-		xr3d_room_floor_add(c, xr3d_ground(c));	/* VR ROOM: the shadow floor (test view not lowered) */
+	{
+		const float g = xr3d_ground(c);
+		xr3d_room_stage_add(c, g);	/* VR ROOM: the arena's edge / top / all (menu ROOM FLOOR) */
+		xr3d_room_floor_add(c, g);	/* VR ROOM: the shadow floor (test view not lowered) */
+	}
 	for (int view = 0; view < 2; view++)
 	{
 		/* view 1: R_y(60) about (0, 0, -d): V = T(0,0,-d) * R * T(0,0,d), d = 2 m (the stage) */
@@ -5596,6 +6209,187 @@ static void xr3d_preview(TaCtx *c, u32 bg, int rw, int rh)
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo);
 	glViewport(0, 0, rw, rh);
+}
+
+/* VR ROOM: how much of the arena is shown, so ring-outs can be seen coming (GRAPHICS menu
+   ROOM FLOOR, [vr] room_floor, M1_XR_ROOM_FLOOR): 0 off (fighters only), 1 its edge as a bright
+   line on the floor, 2 its top, 3 all of the arena's floor mesh (top + sides) */
+int xr3d_room_floor = -1;
+int xr3d_room_floor_mode(void)
+{
+	if (xr3d_room_floor < 0)
+	{
+		const char *v = getenv("M1_XR_ROOM_FLOOR") ? getenv("M1_XR_ROOM_FLOOR") : config_get("vr", "room_floor");
+		xr3d_room_floor = v ? atoi(v) & 3 : 1;
+	}
+	return xr3d_room_floor;
+}
+
+/* a stage point -> a TaVert as the game would have sent it (screen x, y, 1/w; behind the game
+   camera: negative 1/w, as vr_mesh_behind) */
+static void xr3d_stage_vert(const float S[3], const float inv[9], TaVert *t)
+{
+	const float *m = xr3d_model;
+	const float r[3] = { S[0] - m[12], S[1] - m[13], S[2] - m[14] };
+	const float X = inv[0] * r[0] + inv[1] * r[1] + inv[2] * r[2];
+	const float Y = inv[3] * r[0] + inv[4] * r[1] + inv[5] * r[2];
+	const float Zc = inv[6] * r[0] + inv[7] * r[1] + inv[8] * r[2];
+	float d = -Zc;
+	if (fabsf(d) < 0.02f)
+		d = d < 0 ? -0.02f : 0.02f;
+	memset(t, 0, sizeof(*t));
+	t->x = X / d * xr3d_pr[2] + xr3d_pr[0];
+	t->y = -Y / d * xr3d_pr[3] + xr3d_pr[1];
+	t->z = 1 / d;
+}
+
+/* VR ROOM: the arena's floor (owners B4E0, B700 on Chaos) as the game drew it this frame, its
+   triangles copied (owner XR3D_ROOMSTAGE_OWNER, which ROOM keeps): mode 3 all within 40 m of the
+   fighters, mode 2 the top only (level within 14 deg, within 0.4 m of the ground the fighters stand
+   on); mode 1 instead the outline of that top (edges used by one top triangle only) as a 6 cm line
+   lying 1 cm above it. Caller restores nv/np */
+static void xr3d_room_stage_add(TaCtx *c, float ground)
+{
+	const int mode = xr3d_room_floor_mode();
+	if (!mode)
+		return;
+	enum { MAXT = 8192, H = 32768 };
+	static u32 tri[MAXT][3];	/* vertex indices, front-facing order */
+	static u8 top[MAXT];
+	static struct { int ax, az, bx, bz; float a[3], b[3]; u32 n; } edge[H];
+	static u32 used[H], nused;
+	int nt = 0, ntop = 0;
+	const u32 np0 = c->np;
+	for (u32 i = 0; i < np0 && nt < MAXT; i++)
+	{
+		const TaPoly *p = &c->p[i];
+		if ((p->owner != 0x8c03b4e0u && p->owner != 0x8c03b700u) || p->cls || p->sprite || p->count < 3)
+			continue;
+		for (u32 k = 0; k + 2 < p->count && nt < MAXT; k++)
+		{
+			u32 a = p->first + k, b = a + 1, d = a + 2;
+			if (k & 1)
+			{
+				const u32 x = a;
+				a = b, b = x;	/* strips alternate their winding */
+			}
+			float q[3][3];
+			const u32 id[3] = { a, b, d };
+			int ok = 1;
+			for (int j = 0; j < 3; j++)
+			{
+				const TaVert *t = &c->v[id[j]];
+				if (!(fabsf(t->z) > 1e-7f && fabsf(t->z) < 1e20f))
+				{
+					ok = 0;
+					break;
+				}
+				xr3d_to_stage(t, q[j]);
+			}
+			if (!ok)
+				continue;
+			const float mx = (q[0][0] + q[1][0] + q[2][0]) / 3 - xr3d_focus[0], mz = (q[0][2] + q[1][2] + q[2][2]) / 3 - xr3d_focus[1];
+			if (mx * mx + mz * mz > 40 * 40)
+				continue;
+			const float u[3] = { q[1][0] - q[0][0], q[1][1] - q[0][1], q[1][2] - q[0][2] }, w[3] = { q[2][0] - q[0][0], q[2][1] - q[0][1], q[2][2] - q[0][2] };
+			const float n[3] = { u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0] };
+			const float len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+			if (!(len > 1e-6f))
+				continue;
+			int lvl = fabsf(n[1]) > 0.97f * len;
+			for (int j = 0; j < 3 && lvl; j++)
+				lvl = fabsf(q[j][1] - ground) < 0.4f;
+			tri[nt][0] = a, tri[nt][1] = b, tri[nt][2] = d, top[nt] = (u8)lvl;
+			ntop += lvl;
+			if (mode == 3 || (mode == 2 && lvl))
+			{
+				if (c->nv + 3 >= TA_MAXV || c->np + 1 >= TA_MAXP)
+					return;
+				TaPoly *o = &c->p[c->np++];
+				*o = *p;
+				o->owner = XR3D_ROOMSTAGE_OWNER, o->stage = 0, o->player = 0;
+				o->first = c->nv, o->count = 3;
+				for (int j = 0; j < 3; j++)
+					c->v[c->nv++] = c->v[id[j]];
+			}
+			else if (mode == 1 && lvl)
+			{	/* the top's edges, keyed by their ends rounded to 3 cm */
+				for (int j = 0; j < 3; j++)
+				{
+					const float *A = q[j], *B = q[(j + 1) % 3];
+					int ax = (int)lrintf(A[0] / 0.03f), az = (int)lrintf(A[2] / 0.03f), bx = (int)lrintf(B[0] / 0.03f), bz = (int)lrintf(B[2] / 0.03f);
+					if (ax == bx && az == bz)
+						continue;
+					const int sw = ax > bx || (ax == bx && az > bz);
+					if (sw)
+					{
+						int t;
+						t = ax, ax = bx, bx = t;
+						t = az, az = bz, bz = t;
+					}
+					u32 h = ((u32)ax * 73856093u ^ (u32)az * 19349663u ^ (u32)bx * 83492791u ^ (u32)bz * 2654435761u) & (H - 1);
+					while (edge[h].n && !(edge[h].ax == ax && edge[h].az == az && edge[h].bx == bx && edge[h].bz == bz))
+						h = (h + 1) & (H - 1);
+					if (!edge[h].n)
+					{
+						if (nused >= H / 2)
+							continue;
+						edge[h].ax = ax, edge[h].az = az, edge[h].bx = bx, edge[h].bz = bz;
+						memcpy(edge[h].a, sw ? B : A, sizeof(float) * 3), memcpy(edge[h].b, sw ? A : B, sizeof(float) * 3);
+						used[nused++] = h;
+					}
+					edge[h].n++;
+				}
+			}
+			nt++;
+		}
+	}
+	int nborder = 0;
+	if (mode == 1)
+	{
+		float inv[9];
+		m3_inverse(xr3d_model, inv);
+		TaPoly tmpl;
+		memset(&tmpl, 0, sizeof(tmpl));
+		tmpl.isp = 6u << 29;	/* depth: greater or equal, writes depth, no culling, untextured, Gouraud */
+		tmpl.tsp = (1u << 29) | (2u << 22);	/* src ONE, dst ZERO; no fog */
+		tmpl.list = 0, tmpl.shadow = 0, tmpl.owner = XR3D_ROOMSTAGE_OWNER;
+		for (u32 e = 0; e < nused; e++)
+		{
+			const u32 h = used[e];
+			if (edge[h].n == 1 && c->nv + 8 < TA_MAXV && c->np + 2 < TA_MAXP)
+			{	/* a 10 cm band 2 cm above the top + a 6 cm upright strip along it (seen edge-on from
+				   far, a flat line alone breaks up) */
+				const float *A = edge[h].a, *B = edge[h].b;
+				const float dx = B[0] - A[0], dz = B[2] - A[2], l = sqrtf(dx * dx + dz * dz);
+				const float hw = 0.05f, px = -dz / l * hw, pz = dx / l * hw;
+				const float ex = dx / l * hw, ez = dz / l * hw;	/* overlap at the corners */
+				const float P[8][3] = {
+					{ A[0] - ex + px, A[1] + 0.02f, A[2] - ez + pz }, { A[0] - ex - px, A[1] + 0.02f, A[2] - ez - pz },
+					{ B[0] + ex + px, B[1] + 0.02f, B[2] + ez + pz }, { B[0] + ex - px, B[1] + 0.02f, B[2] + ez - pz },
+					{ A[0] - ex, A[1], A[2] - ez }, { A[0] - ex, A[1] + 0.06f, A[2] - ez },
+					{ B[0] + ex, B[1], B[2] + ez }, { B[0] + ex, B[1] + 0.06f, B[2] + ez } };
+				for (int k = 0; k < 2; k++)
+				{
+					TaPoly *o = &c->p[c->np++];
+					*o = tmpl;
+					o->first = c->nv, o->count = 4;
+					for (int j = 0; j < 4; j++)
+					{
+						TaVert *t = &c->v[c->nv++];
+						xr3d_stage_vert(P[k * 4 + j], inv, t);
+						t->col = k ? 0xff1890c0u : 0xff30e8ffu;	/* bright cyan, the strip darker */
+					}
+				}
+				nborder++;
+			}
+			edge[h].n = 0;
+		}
+		nused = 0;
+	}
+	static u64 next;
+	if (rendered >= next)
+		next = rendered + 600, printf("xr3d: room floor mode %d: %d floor triangles, %d top, %d edge lines\n", mode, nt, ntop, nborder);
 }
 
 /* VR ROOM: an invisible floor (depth + shadow stencil only, no colour) at the ground the
@@ -5701,8 +6495,160 @@ static int xr3d_hud_draw(TaCtx *c, int rw, int rh)
 	return 1;
 }
 
+/* multiview eye pass (Quest, xr.c xr_mv_*): a second main program whose vertex shader runs once
+   per eye (GL_OVR_multiview2) and takes the eye's matrix from xr_mvp_v[gl_ViewID_OVR]. For the
+   pass, prog / UL point at it (mv_switch) and the main program's uniform values are copied over. */
+static GLuint prog_flat, prog_mv;
+static ULocs UL_flat, UL_mv;
+static int mv_state = -1;	/* -1 not tried, 0 off, 1 ready */
+#if defined(__ANDROID__)
+static struct { GLint src, dst; GLenum type; } mv_tab[64];
+static int mv_ntab;
+static void uni_locs(GLuint p)
+{
+	UL.tex = glGetUniformLocation(p, "tex");
+	UL.mode = glGetUniformLocation(p, "mode");
+	UL.flags = glGetUniformLocation(p, "flags");
+	UL.alpha_ref = glGetUniformLocation(p, "alpha_ref");
+	UL.fog = glGetUniformLocation(p, "fog");
+	UL.fog_col = glGetUniformLocation(p, "fog_col");
+	UL.fog_col_ram = glGetUniformLocation(p, "fog_col_ram");
+	UL.fog_density = glGetUniformLocation(p, "fog_density");
+	UL.fog_tab = glGetUniformLocation(p, "fog_tab");
+	UL.target = glGetUniformLocation(p, "target");
+	UL.ymap = glGetUniformLocation(p, "ymap");
+	UL.xmap = glGetUniformLocation(p, "xmap");
+	UL.umap = glGetUniformLocation(p, "umap");
+	UL.xoff = glGetUniformLocation(p, "xoff");
+	UL.xzoom = glGetUniformLocation(p, "xzoom");
+	UL.xr3d = glGetUniformLocation(p, "xr3d");
+	UL.xr_mvp = glGetUniformLocation(p, "xr_mvp");
+	if (UL.xr_mvp < 0)
+		UL.xr_mvp = glGetUniformLocation(p, "xr_mvp_v");
+	UL.xr_proj = glGetUniformLocation(p, "xr_proj");
+}
+static int mv_ready(void)
+{
+	if (mv_state >= 0)
+		return mv_state;
+	mv_state = 0;
+	if (!xr_mv_on())
+		return 0;
+	/* the vertex shader with the multiview header and a matrix per eye */
+	const char *ver_end = strchr(vs_src, '\n') + 1;	/* after "#version 320 es" */
+	const char *decl = "uniform mat4 xr_mvp;";
+	const char *d = strstr(vs_src, decl);
+	if (!d)
+		return 0;
+	static char src[16384];
+	snprintf(src, sizeof(src), "%.*s#extension GL_OVR_multiview2 : require\n%.*s"	/* (extensions before any code) */
+			 "layout(num_views = 2) in;\nuniform mat4 xr_mvp_v[2];\n#define xr_mvp xr_mvp_v[gl_ViewID_OVR]\n%s",
+			 (int)(ver_end - vs_src), vs_src, (int)(d - ver_end), ver_end, d + strlen(decl));
+	prog_mv = glCreateProgram();
+	glAttachShader(prog_mv, shader(GL_VERTEX_SHADER, src));
+	glAttachShader(prog_mv, shader(GL_FRAGMENT_SHADER, fs_src));
+	glLinkProgram(prog_mv);
+	GLint ok = 0;
+	glGetProgramiv(prog_mv, GL_LINK_STATUS, &ok);
+	if (!ok)
+	{
+		char log[1024];
+		glGetProgramInfoLog(prog_mv, sizeof(log), NULL, log);
+		printf("xr3d: multiview program failed: %s\n", log);
+		return 0;
+	}
+	prog_flat = prog;
+	UL_flat = UL;
+	uni_locs(prog_mv);
+	UL_mv = UL;
+	UL = UL_flat;
+	/* the uniforms to copy at each pass (all but the eye matrices) */
+	GLint n = 0;
+	glGetProgramiv(prog_flat, GL_ACTIVE_UNIFORMS, &n);
+	for (GLint i = 0; i < n; i++)
+	{
+		char name[64], nm[80];
+		GLsizei len;
+		GLint size;
+		GLenum type;
+		glGetActiveUniform(prog_flat, (GLuint)i, sizeof(name), &len, &size, &type, name);
+		char *br = strchr(name, '[');
+		if (br)
+			*br = 0;
+		if (!strcmp(name, "xr_mvp"))
+			continue;
+		for (GLint k = 0; k < size && mv_ntab < 64; k++)
+		{
+			if (size > 1)
+				snprintf(nm, sizeof(nm), "%s[%d]", name, k);
+			else
+				snprintf(nm, sizeof(nm), "%s", name);
+			const GLint a = glGetUniformLocation(prog_flat, nm), b = glGetUniformLocation(prog_mv, nm);
+			if (a >= 0 && b >= 0)
+				mv_tab[mv_ntab].src = a, mv_tab[mv_ntab].dst = b, mv_tab[mv_ntab++].type = type;
+		}
+	}
+	mv_state = 1;
+	printf("xr3d: multiview program ready (%d uniforms shared)\n", mv_ntab);
+	return 1;
+}
+/* on: the eye pass uses the multiview program (with the main program's uniform values); off: back */
+static void mv_switch(int on)
+{
+	if (on)
+	{
+		glUseProgram(prog_mv);
+		for (int i = 0; i < mv_ntab; i++)
+		{
+			GLfloat f[16];
+			GLint v[4];
+			const GLint a = mv_tab[i].src, b = mv_tab[i].dst;
+			switch (mv_tab[i].type)
+			{
+			case GL_FLOAT: glGetUniformfv(prog_flat, a, f); glUniform1fv(b, 1, f); break;
+			case GL_FLOAT_VEC2: glGetUniformfv(prog_flat, a, f); glUniform2fv(b, 1, f); break;
+			case GL_FLOAT_VEC3: glGetUniformfv(prog_flat, a, f); glUniform3fv(b, 1, f); break;
+			case GL_FLOAT_VEC4: glGetUniformfv(prog_flat, a, f); glUniform4fv(b, 1, f); break;
+			case GL_FLOAT_MAT4: glGetUniformfv(prog_flat, a, f); glUniformMatrix4fv(b, 1, GL_FALSE, f); break;
+			case GL_INT_VEC2: glGetUniformiv(prog_flat, a, v); glUniform2iv(b, 1, v); break;
+			case GL_INT_VEC4: glGetUniformiv(prog_flat, a, v); glUniform4iv(b, 1, v); break;
+			default: glGetUniformiv(prog_flat, a, v); glUniform1iv(b, 1, v); break;	/* int, bool, samplers */
+			}
+		}
+		prog = prog_mv;
+		UL = UL_mv;
+		xr3d_views = 2;
+	}
+	else
+	{
+		prog = prog_flat;
+		UL = UL_flat;
+		xr3d_views = 1;
+		glUseProgram(prog);
+	}
+	st_valid = 0;
+}
+#else
+static int mv_ready(void) { return 0; }
+static void mv_switch(int on) { (void)on; }
+#endif
+
+/* 3D fights show the eyes + the HUD alone: the flat picture is not used, so it is not drawn
+   (set by the last eye pass; M1_XR_FLATSKIP=0 draws it anyway) */
+static int xr3d_flat_unused;
+extern double xr_t_eyes;	/* xr.c timing: time spent drawing the eyes */
+double xr_now(void);
+static void xr3d_pass_(TaCtx *c, u32 bg, int rw, int rh);
 static void xr3d_pass(TaCtx *c, u32 bg, int rw, int rh)
 {
+	const double t = xr_now();
+	xr3d_flat_unused = 0;
+	xr3d_pass_(c, bg, rw, rh);
+	xr_t_eyes += xr_now() - t;
+}
+static void xr3d_pass_(TaCtx *c, u32 bg, int rw, int rh)
+{
+	xr3d_cam_ctx = c;
 	if (!xr_frame_begin())
 		return;
 	float pr[4];
@@ -5712,7 +6658,11 @@ static void xr3d_pass(TaCtx *c, u32 bg, int rw, int rh)
 	   turn; newest = latest file time). M1_XR3D_SHOTS=0: none */
 	static int shots_left = -1;
 	if (shots_left < 0)
+#if defined(__ANDROID__)
+		shots_left = getenv("M1_XR3D_SHOTS") ? atoi(getenv("M1_XR3D_SHOTS")) : 0;	/* Quest: reading the eye back stalls the GPU */
+#else
 		shots_left = getenv("M1_XR3D_SHOTS") ? atoi(getenv("M1_XR3D_SHOTS")) : 12;
+#endif
 	const int shoot = shots_left > 0 && rendered % 600 == 0;
 	static int shot_no;
 	const int mr = xr_mr_active();
@@ -5724,6 +6674,7 @@ static void xr3d_pass(TaCtx *c, u32 bg, int rw, int rh)
 	memcpy(xr3d_pr, pr, sizeof(xr3d_pr));
 	if (world && rd32(0x8c24a584) == 1)
 	{
+		xr3d_lockcheck(c);
 		xr3d_update_focus(c);
 		xr3d_apply_focus(model);
 		if (xr3d_room)
@@ -5743,11 +6694,40 @@ static void xr3d_pass(TaCtx *c, u32 bg, int rw, int rh)
 	if (!all && !fight)
 		n3d = 0;
 	const int hud = n3d >= 20 && xr3d_hud_draw(c, rw, rh);	/* before the fill (2D only anyway) */
+	{
+		static int skip = -1;
+		if (skip < 0)
+			skip = !(getenv("M1_XR_FLATSKIP") && !atoi(getenv("M1_XR_FLATSKIP")));
+		xr3d_flat_unused = skip && hud && fight;
+	}
 	const u32 keep_nv = c->nv, keep_np = c->np;
 	if (n3d >= 20 && fight && !xr3d_room)
 		xr3d_fill_add(c), xr3d_cache_add(c), xr3d_lava_remap(c);
 	if (n3d >= 20 && fight && xr3d_room && world)
-		xr3d_room_floor_add(c, xr3d_room_g);
+		xr3d_room_stage_add(c, xr3d_room_g), xr3d_room_floor_add(c, xr3d_room_g);
+	float mv_mvp[32];
+	int mv_w, mv_h;
+	if (!shoot && mv_ready() && xr_mv_begin(model, world, mv_mvp, &mv_w, &mv_h))
+	{
+		/* multiview (Quest): both eyes in one pass */
+		mv_switch(1);
+		if (n3d < 20)
+		{
+			glClearColor(0, 0, 0, mr ? 0 : 1);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+		}
+		else
+			xr3d_draw_view(c, bg, mv_mvp, pr, mr);
+		mv_switch(0);
+		if (hud)
+			xr_mv_panel(hud_tex, rw, rh, 0, 1);
+		else if (!(xr3d_room && n3d >= 20))
+			xr_mv_panel(resolve_tex, rw, rh, n3d < 20, 0);
+		glUseProgram(prog);
+		glBindVertexArray(vao);
+		xr_mv_end();
+	}
+	else
 	for (int i = 0; i < 2; i++)
 	{
 		float mvp[16];
@@ -6125,7 +7105,7 @@ static void render_frame_draw(TaCtx *c)
 			printf("modelog render %llu: mode %u pages %u over %u hold %d\n", (unsigned long long)rendered, mode, changed, over, hold);
 		last_mode = mode;
 	}
-	if (!hold)
+	if (!hold && !(xr3d_flat_unused && getenv("M1_XR") && xr_view_mode()))
 	{
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 		draw_lists(c);
@@ -6161,6 +7141,8 @@ static void render_frame_draw(TaCtx *c)
 	}
 	else if (getenv("M1_XR3D_PREVIEW"))
 		xr3d_preview(c, bg, rw, rh);
+	if (getenv("M1_XR3D_PREVIEW") && rendered < xr3d_seq_until)
+		screenshot(rendered, rw, rh);	/* M1_XR_SEQ=auto: the flat picture too */
 	for (int i = 0; i < nshots; i++)
 		if (shots[i] == rendered)
 		{

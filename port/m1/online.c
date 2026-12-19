@@ -60,7 +60,7 @@ void online_menu(SH4 *c, void (*f)(SH4 *));
 #define POOL_N 6
 #define ID_BACK 21			/* TO MAIN MENU */
 /* values of the lobby's action entries (the game's own go up to 0x13) */
-enum { V_PEER = 0x40, V_CANCEL = 0x48, V_ACCEPT, V_DECLINE, V_STATUS, V_L_UPDATE, V_G_DISPLAY = 0x50, V_G_RES, V_G_AA, V_G_VSYNC, V_G_LOADING, V_G_HUD, V_G_BG, V_G_TEXT, V_G_VOLUME, V_G_MORE, V_G_UPDATE, V_G_FIRST, V_G_PORTRAITS, V_G_XRVIEW, V_G_XRSHADOW };	/* V_STATUS: a status line (selecting it does nothing; a disabled line would show "Not available in this version.") */
+enum { V_PEER = 0x40, V_CANCEL = 0x48, V_ACCEPT, V_DECLINE, V_STATUS, V_L_UPDATE, V_G_DISPLAY = 0x50, V_G_RES, V_G_AA, V_G_VSYNC, V_G_LOADING, V_G_HUD, V_G_BG, V_G_TEXT, V_G_VOLUME, V_G_MORE, V_G_UPDATE, V_G_FIRST, V_G_PORTRAITS, V_G_XRVIEW, V_G_XRSHADOW, V_G_XRFLOOR = V_EXIT + 1 };	/* V_G_XRFLOOR: not 0x5f (V_EXIT). V_STATUS: a status line (selecting it does nothing; a disabled line would show "Not available in this version.") */
 
 static void put32(u32 a, u32 v) { memcpy(&sh4_ram[a & 0xffffff], &v, 4); }
 static void put16(u32 a, u16 v) { memcpy(&sh4_ram[a & 0xffffff], &v, 2); }
@@ -1019,6 +1019,8 @@ int xr_view_mode(void);	/* xr.c: 0 flat, 1 3D, 2 MR, 3 ROOM */
 void xr_view_next(void);
 extern int xr3d_shadows;	/* render.c: VR shadows (modifier volumes in the eyes) */
 int xr3d_shadows_on(void);
+extern int xr3d_room_floor;	/* render.c: VR ROOM floor shown, 0 off 1 edge 2 top 3 all */
+int xr3d_room_floor_mode(void);
 int xr_eye_msaa(void);
 void xr_eye_msaa_next(void);
 void config_set(const char *section, const char *key, const char *value);
@@ -1054,6 +1056,10 @@ static void build_graphics(u32 cur)
 	{
 		static const char *const bg[4] = { "BACKGROUNDS BLUR", "BACKGROUNDS REPLACE", "BACKGROUNDS STRETCH", "BACKGROUNDS BLACK" };
 		line(loading_fast() ? "LOADING FAST" : "LOADING ORIGINAL", "Original: Dreamcast disc speed. Fast: instant.", V_G_LOADING, 1);
+		static const char *const rf[4] = { "ROOM FLOOR OFF", "ROOM FLOOR EDGE", "ROOM FLOOR TOP", "ROOM FLOOR FULL" };
+		if (getenv("M1_XR"))	/* in the headset (menus there show on a big screen): the VR ROOM arena */
+			line(rf[xr3d_room_floor_mode()], "VR ROOM arena: edge line, top, all, or off.", V_G_XRFLOOR, 1);
+		else
 		line(bg[video_backgrounds()], "4:3 pictures: stretched, blurred or black sides.", V_G_BG, 1);
 		static const char *const text[3] = { "TEXT HI-RES", "TEXT ORIGINAL", "TEXT SHARP" };
 		line(text[video_text_mode()], "Hi-res, original (lighter), or sharp pixels.", V_G_TEXT, 1);
@@ -1120,6 +1126,14 @@ static void graphics_choose(int v)
 	else if (v == V_G_XRSHADOW)
 		xr3d_shadows = !xr3d_shadows_on(), printf("xr3d: shadows %s\n", xr3d_shadows ? "on" : "off"),
 		config_set("vr", "shadows", xr3d_shadows ? "1" : "0"), config_save();
+	else if (v == V_G_XRFLOOR)
+	{
+		char b[4];
+		xr3d_room_floor = (xr3d_room_floor_mode() + 1) & 3;
+		snprintf(b, sizeof(b), "%d", xr3d_room_floor);
+		printf("xr3d: room floor %d\n", xr3d_room_floor);
+		config_set("vr", "room_floor", b), config_save();
+	}
 	else if (v == V_G_RES)
 		video_next_resolution();
 	else if (v == V_G_AA && getenv("M1_XR"))
@@ -1450,7 +1464,7 @@ void online_menu(SH4 *c, void (*f)(SH4 *))
 		c->r[0] = 0x12;
 		lobby_choose((int)v);
 	}
-	else if (slot_kind == SLOT_GRAPHICS && v >= V_G_DISPLAY && v <= V_G_XRSHADOW)
+	else if (slot_kind == SLOT_GRAPHICS && ((v >= V_G_DISPLAY && v <= V_G_XRSHADOW) || v == V_G_XRFLOOR))
 	{
 		put32(cur + 0x28, 0);
 		c->r[0] = 0x12;

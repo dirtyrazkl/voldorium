@@ -18,6 +18,7 @@ typedef struct
 	u8 cls;					/* 2D class of the code that drew it (M1_2D_*), 0 = 3D */
 	u8 stage;				/* drawn by the stage renderer (VR MR hides it) */
 	u32 owner;				/* render_scene's child that drew it (m1_draw_owner) */
+	u8 player;				/* fighters (owner CF60): 1 = the first fighter call of render_scene (P1), 2 = the second (m1_draw_player) */
 	u16 grp;				/* 2D group (m1_2d_group) of the code that drew it */
 	u8 shadow;				/* PCW bit 7: affected by modifier volumes (cheap shadow) */
 	u16 clip_rect[4];		/* x0, y0, x1, y1 in pixels (from 32-pixel tiles) */
@@ -33,6 +34,9 @@ typedef struct
 	float *mv;				/* opaque modifier volume triangles: 9 floats (x, y, 1/w x 3) each */
 	u8 *mvmode;				/* per triangle: volume instruction (bits 0-2), volume last (bit 3), new parameter (bit 7) */
 	u32 nmv;
+	float cam[16];			/* the game camera (m1_cam) when its fighters (else first 3D polygon) arrived */
+	u64 cam_seq;			/* m1_cam_seq then; 0 = none yet */
+	int cam_fighter;		/* latched at a fighter polygon */
 } TaCtx;
 
 void ta_input(const u8 *data, u32 len);
@@ -40,6 +44,8 @@ extern u8 ta_cur_stage;		/* hw.c: the stage tag of the TA input being fed */
 u8 ta_stage_at(u32 a);
 u32 ta_owner_at(u32 a);
 extern u32 ta_cur_owner;
+u8 ta_player_at(u32 a);
+extern u8 ta_cur_player;
 extern int ta_via_sq;		/* set by hw.c around store-queue TA input */
 extern u8 ta_cur_class;		/* 2D class of the parameter being input (hw.c sets it) */
 extern u16 ta_cur_group;	/* and its 2D group */

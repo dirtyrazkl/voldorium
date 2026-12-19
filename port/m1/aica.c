@@ -47,6 +47,31 @@ extern int m1_resim;
 static u16 rg(u32 off) { u16 v; memcpy(&v, regs + (off & 0xfffc), 2); return v; }
 static void rs(u32 off, u16 v) { memcpy(regs + (off & 0xfffc), &v, 2); }
 
+/* sound thread (aica_tick): the sound chip may run on its own thread. Its environment switches
+   are copied once before it starts (getenv beside a setenv on the game thread is unsafe) */
+static const char *const env_names[] = { "M1_AICAKEYLOG", "M1_CMDLOG", "M1_NODSP", "M1_ARMRATE",
+	"M1_AICADUMP", "M1_AICAREC", "M1_NOARM", "M1_NOIDLE" };
+static char *env_vals[sizeof(env_names) / sizeof(env_names[0])];
+static int env_done;
+static void env_snapshot(void)
+{
+	for (size_t i = 0; i < sizeof(env_names) / sizeof(env_names[0]); i++)
+		env_vals[i] = getenv(env_names[i]) ? strdup(getenv(env_names[i])) : NULL;
+	env_done = 1;
+}
+const char *aica_env(const char *name)
+{
+	if (env_done)
+		for (size_t i = 0; i < sizeof(env_names) / sizeof(env_names[0]); i++)
+			if (!strcmp(name, env_names[i]))
+				return env_vals[i];
+	return getenv(name);
+}
+void aica_sync(void);
+int audio_volume(void);
+static __thread int in_worker;	/* this thread is the sound thread */
+static int ext_line = -1;	/* sound thread: the SH-4 interrupt line, applied by the game thread */
+
 enum
 {
 	R_MVOL = 0x2800, R_MSLC = 0x280c, R_MON = 0x2810, R_CA = 0x2814,
@@ -200,7 +225,7 @@ static void key_on(int c)
 		static double from, to;
 		if (on < 0)
 		{
-			const char *e = getenv("M1_AICAKEYLOG");
+			const char *e = aica_env("M1_AICAKEYLOG");
 			on = e && sscanf(e, "%lf-%lf", &from, &to) == 2;
 		}
 		const double t = (double)clk.samples / 44100;
@@ -528,7 +553,11 @@ static void update_irq(void)
 	}
 	rs(R_L, (u16)clk.irq_level);
 	arm.fiq = clk.irq_out;
-	hw_ext_irq(1, (rg(R_MCIEB) & rg(R_MCIPD) & 0x7ff) != 0);
+	const int line = (rg(R_MCIEB) & rg(R_MCIPD) & 0x7ff) != 0;
+	if (in_worker)
+		__atomic_store_n(&ext_line, line, __ATOMIC_RELEASE);
+	else
+		hw_ext_irq(1, line);
 }
 
 static void pend(u32 bits)
@@ -613,7 +642,7 @@ static void reg_write(u32 off, u32 v, int size)
 	{
 		const int was = rg(a) & 1;
 		rs(a, nv);
-		if (!(nv & 1) && was && !getenv("M1_NOARM"))	/* M1_NOARM=1: the ARM stays in reset (no sound) */
+		if (!(nv & 1) && was && !aica_env("M1_NOARM"))	/* M1_NOARM=1: the ARM stays in reset (no sound) */
 		{
 			arm7_reset();
 			arm.running = 1;
@@ -647,7 +676,7 @@ u32 aica_arm_read(u32 addr, int size)
 		memcpy(&v, aica_ram + o, (size_t)size);
 		static int log = -1;
 		if (log < 0)
-			log = getenv("M1_CMDLOG") != 0;
+			log = aica_env("M1_CMDLOG") != 0;
 		if (log && o == 0x13400 && v)
 			printf("cmdlog: sample %llu ARM pc %06x reads flag %08x (mode %02x)\n", (unsigned long long)clk.samples, arm.pc, v, arm.cpsr & 0x1f);
 		return v;
@@ -669,7 +698,7 @@ void aica_arm_write(u32 addr, u32 value, int size)
 		memcpy(aica_ram + (addr & (RAM_SIZE - 1)), &value, (size_t)size);
 		static int log = -1;
 		if (log < 0)
-			log = getenv("M1_CMDLOG") != 0;
+			log = aica_env("M1_CMDLOG") != 0;
 		if (log && (addr & (RAM_SIZE - 1)) >= 0x14000 && (addr & (RAM_SIZE - 1)) < 0x14300)
 			printf("cmdlog: sample %llu ARM pc %06x writes %06x = %08x\n", (unsigned long long)clk.samples, arm.pc, addr, value);
 		return;
@@ -683,6 +712,7 @@ u64 m1_cycles(void);
 /* SH-4 side: 0x00700000-0x0070FFFF registers, 0x00710000-0x00710008 clock */
 u32 aica_sh4_read(u32 p, int size)
 {
+	aica_sync();
 	if (p >= 0x00710000u)
 	{
 		const u32 secs = 1577923200u + (u32)(m1_cycles() / 200000000u);	/* 2000-01-01, seconds since 1950 */
@@ -693,6 +723,7 @@ u32 aica_sh4_read(u32 p, int size)
 
 void aica_sh4_write(u32 p, u32 v, int size)
 {
+	aica_sync();
 	if (p >= 0x00710000u)
 		return;
 	if (size == 4)
@@ -817,7 +848,7 @@ static int dsp_active(void)
 {
 	static int off = -1;	/* M1_NODSP=1: no DSP (dry signal only) */
 	if (off < 0)
-		off = getenv("M1_NODSP") != 0;
+		off = aica_env("M1_NODSP") != 0;
 	if (off)
 		return 0;
 	for (u32 i = 0; i < 128 * 4; i++)
@@ -1013,7 +1044,7 @@ static void sample(void)
 {
 	static int per_sample = -1;	/* M1_ARMRATE: ARM instructions per output sample */
 	if (per_sample < 0)
-		per_sample = getenv("M1_ARMRATE") ? atoi(getenv("M1_ARMRATE")) : ARM_PER_SAMPLE;
+		per_sample = aica_env("M1_ARMRATE") ? atoi(aica_env("M1_ARMRATE")) : ARM_PER_SAMPLE;
 	arm7_run(per_sample);
 	/* timers A-C: count every 2^prescale samples, interrupt on overflow */
 	u32 irq = 1u << 10;	/* sample interval */
@@ -1056,7 +1087,7 @@ static void sample(void)
 		if (nwanted < 0)
 		{
 			nwanted = 0;
-			const char *e = getenv("M1_AICADUMP");
+			const char *e = aica_env("M1_AICADUMP");
 			while (e && *e && nwanted < 512)
 			{
 				char *end;
@@ -1091,7 +1122,7 @@ static void sample(void)
 	{
 		if (rec_start == -2)
 		{
-			const char *e = getenv("M1_AICAREC");
+			const char *e = aica_env("M1_AICAREC");
 			rec_start = e ? atoll(e) : -1;
 			const char *c = e ? strchr(e, ':') : NULL;
 			if (c) rec_secs = atoi(c + 1);
@@ -1121,6 +1152,127 @@ static void sample(void)
 
 /* the virtual clock advanced by n SH-4 cycles (200 MHz) */
 double aica_ms;	/* M1_PERF: wall time spent in the sound chip */
+static void run_samples(u64 k)
+{
+	const u64 t0 = SDL_GetPerformanceCounter();
+	while (k--)
+		sample();
+	aica_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+}
+
+/* Sound thread (default on; M1_AICA_THREAD=0 = off): the game thread hands over the samples
+   its clock has passed and the sound thread makes them. Before the game reads or writes the
+   chip or its RAM (aica_sync: hw.c accesses, G2 DMA, states) it waits until the sound thread
+   has caught up, so every access sees the same chip state as without the thread (same sound,
+   deterministic). The interrupt line to the SH-4 is passed back at the next tick; while the
+   SH-4 has AICA interrupts enabled (MCIEB), or in netplay re-simulation, samples run inline. */
+#if defined(_WIN32)
+static int wk_on;
+void aica_sync(void) {}
+static void post(u64 k) { run_samples(k); }
+#else
+#include <pthread.h>
+static pthread_mutex_t wk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wk_go = PTHREAD_COND_INITIALIZER, wk_done = PTHREAD_COND_INITIALIZER;
+static u64 wk_req, wk_fin, wk_batch;	/* samples handed over / made / not yet handed over */
+static int wk_on = -1, wk_idle;
+static u64 wk_waits, wk_syncs;
+static double wk_wait_ms;
+static void *worker(void *arg)
+{
+	(void)arg;
+	in_worker = 1;
+	pthread_mutex_lock(&wk_mu);
+	for (;;)
+	{
+		while (wk_fin == wk_req)
+		{
+			wk_idle = 1;
+			pthread_cond_wait(&wk_go, &wk_mu);
+			wk_idle = 0;
+		}
+		const u64 k = wk_req - wk_fin;
+		pthread_mutex_unlock(&wk_mu);
+		run_samples(k);
+		pthread_mutex_lock(&wk_mu);
+		__atomic_store_n(&wk_fin, wk_fin + k, __ATOMIC_RELEASE);
+		pthread_cond_broadcast(&wk_done);
+	}
+	return NULL;
+}
+static void hand_over(void)
+{
+	pthread_mutex_lock(&wk_mu);
+	wk_req += wk_batch;
+	wk_batch = 0;
+	if (wk_idle)
+		pthread_cond_signal(&wk_go);
+	pthread_mutex_unlock(&wk_mu);
+}
+static void apply_line(void)
+{
+	static int applied = -1;
+	const int l = __atomic_load_n(&ext_line, __ATOMIC_ACQUIRE);
+	if (l >= 0 && l != applied)
+		hw_ext_irq(1, applied = l);
+}
+void aica_sync(void)
+{
+	if (wk_on <= 0)
+		return;
+	wk_syncs++;
+	if (wk_batch)
+		hand_over();
+	if (__atomic_load_n(&wk_fin, __ATOMIC_ACQUIRE) != wk_req)
+	{
+		const u64 t0 = SDL_GetPerformanceCounter();
+		pthread_mutex_lock(&wk_mu);
+		while (wk_fin != wk_req)
+			pthread_cond_wait(&wk_done, &wk_mu);
+		pthread_mutex_unlock(&wk_mu);
+		wk_waits++;
+		wk_wait_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+	}
+	apply_line();
+}
+static void post(u64 k)
+{
+	if (wk_on < 0)
+	{
+		const char *e = getenv("M1_AICA_THREAD");
+		wk_on = !e || atoi(e) != 0;
+		if (wk_on)
+		{
+			env_snapshot();
+			audio_volume();	/* reads M1_VOLUME once, here */
+			pthread_t t;
+			wk_on = pthread_create(&t, NULL, worker, NULL) == 0;
+			if (wk_on)
+				pthread_detach(t);
+		}
+		printf("AICA: sound thread %s\n", wk_on ? "on" : "off");
+	}
+	if (!wk_on)
+	{
+		run_samples(k);
+		return;
+	}
+	apply_line();
+	wk_batch += k;
+	if (wk_batch >= 64)	/* about 1.5 ms of sound per hand-over */
+		hand_over();
+	static u64 next_log = 44100 * 10;
+	if (wk_req >= next_log)
+	{
+		next_log = wk_req + 44100 * 10;
+		printf("AICA: sound thread: %llu syncs, %llu waits, %.1f ms waited, %.1f ms of sound work\n",
+			   (unsigned long long)wk_syncs, (unsigned long long)wk_waits, wk_wait_ms, aica_ms);
+		wk_syncs = wk_waits = 0, wk_wait_ms = 0;
+		aica_ms = 0;
+	}
+}
+#endif
+
 void aica_tick(u32 n)
 {
 	tables();
@@ -1128,13 +1280,15 @@ void aica_tick(u32 n)
 	clk.acc += n * 441u;	/* 44,100 / 200,000,000 = 441 / 2,000,000 */
 	if (clk.acc < 2000000u)
 		return;
-	const u64 t0 = SDL_GetPerformanceCounter();
-	while (clk.acc >= 2000000u)
+	const u64 k = clk.acc / 2000000u;
+	clk.acc -= (u32)(k * 2000000u);
+	if (m1_resim || (rg(R_MCIEB) & 0x7ff))
 	{
-		clk.acc -= 2000000u;
-		sample();
+		aica_sync();
+		run_samples(k);
 	}
-	aica_ms += (double)(SDL_GetPerformanceCounter() - t0) * 1000.0 / (double)SDL_GetPerformanceFrequency();
+	else
+		post(k);
 }
 
 void aica_init(void)
@@ -1146,6 +1300,7 @@ void aica_init(void)
 
 void aica_report(FILE *f)
 {
+	aica_sync();
 	flush_block();
 	if (wav)
 		wav_header(), fflush(wav);
@@ -1207,6 +1362,7 @@ void aica_report(FILE *f)
 u32 aica_state_size(void) { return RAM_SIZE + sizeof(regs) + sizeof(ch) + sizeof(clk) + sizeof(arm) + sizeof(dsp); }
 void aica_state_save(u8 *p)
 {
+	aica_sync();
 	memcpy(p, aica_ram, RAM_SIZE), p += RAM_SIZE;
 	memcpy(p, regs, sizeof(regs)), p += sizeof(regs);
 	memcpy(p, ch, sizeof(ch)), p += sizeof(ch);
@@ -1216,6 +1372,7 @@ void aica_state_save(u8 *p)
 }
 void aica_state_load(const u8 *p)
 {
+	aica_sync();
 	memcpy(aica_ram, p, RAM_SIZE), p += RAM_SIZE;
 	memcpy(regs, p, sizeof(regs)), p += sizeof(regs);
 	memcpy(ch, p, sizeof(ch)), p += sizeof(ch);

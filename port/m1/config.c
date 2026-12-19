@@ -51,6 +51,11 @@ static char ini_path[1024], exe_dir[1024];
 
 static void find_exe_dir(void)
 {
+	if (getenv("M1_EXE_DIR") && *getenv("M1_EXE_DIR"))	/* Quest: the app's data folder (android_main.c) */
+	{
+		snprintf(exe_dir, sizeof(exe_dir), "%s", getenv("M1_EXE_DIR"));
+		return;
+	}
 #ifdef _WIN32
 	GetModuleFileNameA(0, exe_dir, sizeof(exe_dir));
 #else

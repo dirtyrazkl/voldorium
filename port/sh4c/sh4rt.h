@@ -222,7 +222,11 @@ static inline void sh4_set_host_fpmode(u32 fpscr)
 	if ((fpscr & 3) == 1) r |= 3ull << 22;
 	if ((fpscr >> 18) & 1) r |= 1ull << 24;
 	(void)m;
-	__asm__ volatile("msr fpcr, %0" : : "r"(r));
+	/* writing FPCR is slow (it orders the FP pipeline): only when the mode really changes */
+	unsigned long long cur;
+	__asm__ volatile("mrs %0, fpcr" : "=r"(cur));
+	if (cur != r)
+		__asm__ volatile("msr fpcr, %0" : : "r"(r));
 #else
 	_mm_setcsr(m);
 #endif

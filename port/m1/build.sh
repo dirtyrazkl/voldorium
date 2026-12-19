@@ -22,8 +22,8 @@ glslc render.frag.glsl -o "$BUILD/voldorium.frag.spv" --target-env vulkan10 2>/d
 
 # --- compile the M1 module (68k->SH4 recompiler + host, SH4_MODULE flavor) ---
 echo "[m1] compiling ($TAG)"
-cc -std=gnu23 -I port/sh4c $OPT \
-   $(sdl3 --cflags 2>/dev/null || echo "-lSDL3") \
+cc -std=gnu23 -I sh4c -I ../sh4c -I ../build/xrfix/sysinc $OPT \
+   /usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0 \
    -lm \
    module.c sh4c/port_shim.o ../sh4c/*.o ../../dc/68kdis.o \
    -o "$BUILD/voldorium.elf" -Wl,-e,_start

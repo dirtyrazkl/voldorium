@@ -73,6 +73,34 @@ together with a small native runtime that stands in for the Dreamcast hardware. 
 
 What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
+## VR, mixed reality and Meta Quest 3 (this fork)
+
+This fork adds a VR mode for the **Meta Quest 3**: on Linux streamed from the PC through WiVRn
+(OpenXR), or **standalone on the Quest** as an APK you build yourself. It is work in progress, a
+hobby project.
+
+- **Four views** (GRAPHICS menu in the headset, saved in `[vr] view`): VR FLAT SCREEN (a big
+  cinema screen), VR 3D (the arena in true stereo 3D at life size around you), VR MR (the arena
+  in your room, passthrough), VR ROOM (only the life-size fighters, standing on your real floor).
+- **True 3D from a 2D-projected game**: the game's projected vertices are un-projected with its
+  own projection and camera and drawn again for each eye. The arena is world-locked (it stays
+  put while the game's camera swoops), turned so player 1 is on your left, and its sky,
+  scenery, water and lava are filled in where the game's camera never looked.
+- **VR ROOM**: the fighters stand on the floor the headset measures; the right stick raises or
+  lowers them. ROOM FLOOR shows the arena's edge line (the default), its top, all of it, or
+  nothing, so ring-outs can be seen coming. Shadows fall on your real floor.
+- **HUD** floating above the fight, eye anti-aliasing, mipmapped and upscaled scenery, VR
+  shadows on/off.
+- **Controllers**: the Quest controllers play the game (Xbox-like layout).
+- **Quest standalone** (`port/quest/game/build.sh`, Android NDK + OpenXR loader): arm64 build,
+  OpenGL ES 3.2 renderer, multiview, sound on its own thread, 120 Hz. The disc dump and data go
+  into the app's folder on the headset (`build.sh push`). **The APK contains code translated
+  from the game, like `sc_game.dll`: never share it.**
+
+On the PC: `M1_XR=1 M1_XR3D=1` with an OpenXR runtime; `M1_XR3D_PREVIEW=1` gives a desktop
+preview without a headset. Most VR behaviour has an `M1_XR_*` switch, described in the source
+(`port/m1/render.c`, `port/m1/xr.c`).
+
 ## You need your own copy of the game
 
 > **This repository contains no game code, no game data and no executable.**

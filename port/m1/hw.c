@@ -45,6 +45,7 @@ extern u8 aica_ram[];	/* sound RAM, owned by aica.c */
 u32 aica_sh4_read(u32 p, int size);
 void aica_sh4_write(u32 p, u32 v, int size);
 void aica_tick(u32 n);
+void aica_sync(void);	/* waits for the sound thread before the SH-4 touches sound RAM */
 static u64 ta_bytes, accesses, cycles, renders;
 u64 m1_cycles(void) { return cycles; }
 static FILE *log_file;
@@ -224,16 +225,27 @@ void hw_ext_irq(int bit, int on)
 }
 
 /* INTEVT of the highest-priority pending Holly interrupt the CPU accepts, or 0 */
+/* (called before every translated call: the registers' table entries are remembered, checked
+   by address, instead of hashing 2-8 addresses each time) */
+static struct reg *reg_at(struct reg **cache, u32 a)
+{
+	if (!*cache || (*cache)->addr != a)
+		*cache = reg(a);
+	return *cache;
+}
 u32 hw_pending_intevt(u32 imask)
 {
-	const u32 nrm = regv(ISTNRM), ext = regv(ISTEXT);
+	static struct reg *c_nrm, *c_ext, *c_irl[6];
+	const u32 nrm = reg_at(&c_nrm, ISTNRM)->value, ext = reg_at(&c_ext, ISTEXT)->value;
 	static const struct { u32 nrm, ext, level, intevt; } irl[] = {
 		{ 0x005f6930, 0x005f6934, 6, 0x320 },
 		{ 0x005f6920, 0x005f6924, 4, 0x360 },
 		{ 0x005f6910, 0x005f6914, 2, 0x3a0 },
 	};
+	if (!nrm && !ext)
+		return 0;	/* nothing pending (the masks cannot match) */
 	for (int i = 0; i < 3; i++)
-		if (irl[i].level > imask && ((nrm & regv(irl[i].nrm)) || (ext & regv(irl[i].ext))))
+		if (irl[i].level > imask && ((nrm & reg_at(&c_irl[2 * i], irl[i].nrm)->value) || (ext & reg_at(&c_irl[2 * i + 1], irl[i].ext)->value)))
 			return irl[i].intevt;
 	return 0;
 }
@@ -411,8 +423,19 @@ void hw_tick(u32 n)
 	}
 }
 
+/* the next cycle count at which hw_tick_step has something to do (V Blank-in at line 480 or a
+   new frame); below it only the clock and the sound chip advance. 0: unknown (start, state load).
+   Same results as the full step: line >= 480 <=> cycles % CYC_FRAME >= ceil(480 * CYC_FRAME / 525) */
+static u64 next_event;
+#define CYC_LINE480 ((480ull * CYC_FRAME + 524) / 525)
 static void hw_tick_step(u32 n)
 {
+	if (cycles + n < next_event)
+	{
+		cycles += n;
+		aica_tick(n);
+		return;
+	}
 	const u32 before = beam_line();
 	const u64 frame_before = cycles / CYC_FRAME;
 	cycles += n;
@@ -426,6 +449,10 @@ static void hw_tick_step(u32 n)
 	if ((before < 480 && line >= 480) || (cycles / CYC_FRAME != frame_before && line >= 480))
 		vblank_in();
 	last_line = line;
+	{
+		const u64 fs = cycles - cycles % CYC_FRAME;
+		next_event = cycles < fs + CYC_LINE480 ? fs + CYC_LINE480 : fs + CYC_FRAME;
+	}
 }
 
 static u32 spg_status(void)
@@ -502,6 +529,7 @@ static void copy_to_pvr(u32 dest, u32 src, u32 len)
 			ta_cur_group = ta_group_at(src + i);
 			ta_cur_stage = ta_stage_at(src + i);
 			ta_cur_owner = ta_owner_at(src + i);
+			ta_cur_player = ta_player_at(src + i);
 			ta_input(unit, 32);
 		}
 	}
@@ -565,6 +593,7 @@ static void g2_dma(u32 ch)
 	if (ch != 0 || len > 0x10000)
 		if (m1_verbose)
 			printf("DMA g2 ch%u %08x %s %08x, %u bytes\n", ch, sys, dir ? "<-" : "->", g2, len);
+	aica_sync();
 	for (u32 i = 0; i < len; i++)
 	{
 		const u32 a = g2 + i;
@@ -605,6 +634,7 @@ u32 sh4_hw_read(u32 a, int size)
 	}
 	else if (p >= 0x00800000u && p < 0x00a00000u)
 	{
+		aica_sync();
 		v = rd_le(aram + (p - 0x00800000u), size);
 		/* M1_ARAMLOG=from-to (video frames): count SH-4 reads of sound RAM per function and address */
 		static int on = -1;
@@ -704,6 +734,7 @@ void sh4_hw_write(u32 a, u32 v, int size)
 	logf_access("W", p, v, size);
 	if (p >= 0x00800000u && p < 0x00a00000u)
 	{
+		aica_sync();
 		memcpy(aram + (p - 0x00800000u), &v, size);
 		if (((p >= 0x00813000u && p < 0x00815000u) || (frames >= 580 && frames <= 588 && getenv("M1_CMDALL"))) && getenv("M1_CMDLOG"))
 		{
@@ -795,6 +826,7 @@ void sh4_pref(SH4 *c, u32 a)
 			ta_cur_group = m1_2d_group;
 			ta_cur_stage = m1_stage_draw;
 			ta_cur_owner = m1_draw_owner;
+			ta_cur_player = m1_draw_player;
 			ta_input(src, 32);	/* tile accelerator polygon stream */
 			ta_via_sq = 0;
 		}
@@ -851,7 +883,7 @@ void hw_state_save(void *p)
 	s->cycles = cycles;
 	s->loop_cycles = sh4_loop_cycles;
 	s->frames = frames;
-	s->last_line = last_line;
+	s->last_line = last_line = beam_line();	/* (the fast tick path does not keep last_line) */
 	s->n = nregs;
 	for (u32 i = 0; i < nregs; i++)
 		s->value[i] = regs[i].value;
@@ -864,6 +896,7 @@ void hw_state_load(const void *p)
 	sh4_loop_cycles = s->loop_cycles;
 	frames = s->frames;
 	last_line = s->last_line;
+	next_event = 0;	/* the clock jumped: the next step does the full check */
 	for (u32 i = 0; i < s->n && i < nregs; i++)	/* registers first seen later keep their value */
 		regs[i].value = s->value[i];
 	memcpy(sq, s->sq, sizeof(sq));

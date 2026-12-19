@@ -39,5 +39,6 @@ int state_timer(SH4 *c, u32 addr);
 void state_report(FILE *f);
 extern u8 m1_2d_class;
 extern u8 m1_stage_draw;
+extern u8 m1_draw_player;	/* inside the fighter drawer 0x8C03CF60: 1 = P1's call, 2 = P2's (0: none) */
 extern u32 m1_draw_owner;	/* the function render_scene called that is drawing now (0: none) */	/* inside the stage renderer (stage_model_draw): VR MR hides what it draws */
 extern u16 m1_2d_group;	/* new id on each entry to a known 2D function (one string, one HUD part) */

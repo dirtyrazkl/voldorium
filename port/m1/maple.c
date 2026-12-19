@@ -143,7 +143,7 @@ static const struct pad_feed *feed_map(void)	/* NULL without a feed, mapped once
 	if (!mapped)
 	{
 		mapped = 1;
-		const int fd = open("/dev/shm/vold-pad", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+		const int fd = open(getenv("M1_PAD_FEED") ? getenv("M1_PAD_FEED") : "/dev/shm/vold-pad", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
 		if (fd >= 0)
 		{
 			ftruncate(fd, sizeof(struct pad_feed));

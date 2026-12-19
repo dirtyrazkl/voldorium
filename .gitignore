@@ -39,3 +39,8 @@
 
 __pycache__/
 *.pyc
+
+# local backups and probes (VR work)
+*.before-*
+*.bak
+/port/m1/xrprobe

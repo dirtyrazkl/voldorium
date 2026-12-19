@@ -45,6 +45,7 @@ static struct
 	u8 cls;
 	u8 stage;
 	u32 owner;
+	u8 player;
 	u16 grp;
 	u32 caller;
 } st = { .list = -1, .vsize = 32 };
@@ -78,6 +79,7 @@ void ta_list_init(void)
 {
 	cur = ctx_for(hw_reg(0x005f8128) & 0x7fffffu);	/* TA_ISP_BASE */
 	cur->nv = cur->np = cur->nmv = 0;
+	cur->cam_seq = 0, cur->cam_fighter = 0;
 	cur->serial = ++serial;
 	st.have = 0;
 	st.list = -1;
@@ -159,6 +161,19 @@ static void begin_strip(int sprite)
 	if (cur->np >= TA_MAXP)
 		return;
 	TaPoly *p = &cur->p[cur->np++];
+	{
+		/* VR: the camera these polygons were made with (the game may set the next frame's camera
+		   before this list is drawn) */
+		extern float m1_cam[16];
+		extern u64 m1_cam_seq;
+		const int fighter = st.owner == 0x8c03cf60u;
+		if (m1_cam_seq && !st.cls && ((!cur->cam_seq) || (fighter && !cur->cam_fighter)))
+		{
+			memcpy(cur->cam, m1_cam, sizeof(cur->cam));
+			cur->cam_seq = m1_cam_seq;
+			cur->cam_fighter = fighter;
+		}
+	}
 	p->isp = st.isp;
 	p->tsp = st.tsp;
 	p->tcw = st.tcw;
@@ -171,6 +186,7 @@ static void begin_strip(int sprite)
 	p->cls = st.cls;
 	p->stage = st.stage;
 	p->owner = st.owner;
+	p->player = st.player;
 	p->grp = st.grp;
 	p->shadow = (u8)((st.pcw >> 7) & 1);
 	p->caller = st.caller;
@@ -190,6 +206,7 @@ int ta_via_sq;
 u8 ta_cur_class;
 u8 ta_cur_stage;
 u32 ta_cur_owner;
+u8 ta_cur_player;
 u16 ta_cur_group;
 u32 m1_current_function(void);
 
@@ -200,6 +217,7 @@ static u8 slot_class[0x200000 / 32];
 static u16 slot_group[0x200000 / 32];
 static u8 slot_stage[0x200000 / 32];
 static u32 slot_owner[0x200000 / 32];
+static u8 slot_player[0x200000 / 32];
 u64 tag_writes, tag_writes_2d, tag_page_2d[256];
 void sh4_tag_write(u32 off)
 {
@@ -210,6 +228,7 @@ void sh4_tag_write(u32 off)
 		slot_group[slot] = m1_2d_group;
 		slot_stage[slot] = m1_stage_draw;
 		slot_owner[slot] = m1_draw_owner;
+		slot_player[slot] = m1_draw_player;
 	}
 	tag_writes++;
 	if (m1_2d_class)
@@ -234,6 +253,11 @@ u32 ta_owner_at(u32 a)
 	const u32 off = (a & 0xffffff) - sh4_tag_lo;
 	return off < sh4_tag_len ? slot_owner[off >> 5] : 0;
 }
+u8 ta_player_at(u32 a)
+{
+	const u32 off = (a & 0xffffff) - sh4_tag_lo;
+	return off < sh4_tag_len ? slot_player[off >> 5] : 0;
+}
 u8 ta_stage_at(u32 a)
 {
 	const u32 off = (a & 0xffffff) - sh4_tag_lo;
@@ -252,6 +276,7 @@ static void global_param(const u8 *p, u32 type)
 	st.cls = ta_cur_class;
 	st.stage = ta_cur_stage;
 	st.owner = ta_cur_owner;
+	st.player = ta_cur_player;
 	st.grp = ta_cur_group;
 	st.caller = ta_via_sq ? m1_current_function() : 0;
 	if (st.list < 0)

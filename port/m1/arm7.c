@@ -503,7 +503,7 @@ void arm7_run(int n)
 		return;
 	static int idle_ok = -1;
 	if (idle_ok < 0)
-		idle_ok = !getenv("M1_NOIDLE");
+		{ const char *aica_env(const char *); idle_ok = !aica_env("M1_NOIDLE"); }
 	u32 snap[16], snap_cpsr = 0, snap_pc = ~0u;
 	int since = 0;
 	arm_wrote = 0;

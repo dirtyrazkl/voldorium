@@ -20,6 +20,12 @@ int xr_eye_msaa(void);
 void xr_eye_msaa_next(void);
 void xr_eye_hud(int i, unsigned tex, int rw, int rh);    /* fights: the 2D layer alone, see-through */
 void xr_eye_panel(int i, unsigned tex, int rw, int rh, int big); /* the flat picture as a panel (big: no 3D on screen) */
+/* multiview (Quest): both eyes in one pass. xr_mv_on: available; xr_mv_begin binds the 2-layer
+   picture and gives both eyes' matrices (mvp[0..15] left, [16..31] right) */
+int  xr_mv_on(void);
+int  xr_mv_begin(const float model[16], int world, float mvp[32], int *w, int *h);
+void xr_mv_panel(unsigned tex, int rw, int rh, int big, int hud);
+void xr_mv_end(void);
 void xr_eye_end(int i);
 void xr_frame_end(void);
 int  xr_mr_active(void);

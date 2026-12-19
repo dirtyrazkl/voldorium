@@ -141,13 +141,23 @@ void m1_fatal(const char *fmt, ...)
 	exit(2);
 }
 
+/* a translated function by address: a direct-mapped cache in front of the binary search (this
+   runs for every call; the search's jumps through the table were the dispatcher's main cost) */
+static struct { u32 a; void (*f)(SH4 *); } find_cache[1 << 14];
 static void (*find(u32 a))(SH4 *)
 {
+	const u32 h = (a >> 1) & ((1u << 14) - 1);
+	if (find_cache[h].a == a && find_cache[h].f)
+		return find_cache[h].f;
 	int lo = 0, hi = sh4_nfns - 1;
 	while (lo <= hi)
 	{
 		int m = (lo + hi) / 2;
-		if (sh4_fns[m].addr == a) return sh4_fns[m].fn;
+		if (sh4_fns[m].addr == a)
+		{
+			find_cache[h].a = a, find_cache[h].f = sh4_fns[m].fn;
+			return sh4_fns[m].fn;
+		}
 		if (sh4_fns[m].addr < a) lo = m + 1; else hi = m - 1;
 	}
 	return 0;
@@ -269,6 +279,7 @@ static void wide_mesh_visible(SH4 *c, u32 out, u32 n)
 u8 m1_2d_class;
 u8 m1_stage_draw;
 u32 m1_draw_owner;
+u8 m1_draw_player;
 u16 m1_2d_group;
 
 static u8 class_of(u32 a)
@@ -557,9 +568,38 @@ void sh4_call(SH4 *c, u32 a)
 			}
 		}
 	}
+	static int calllog = -1;
+	if (calllog < 0)
+		calllog = getenv("M1_CALLLOG") != 0;
+	if (calllog && m1_draw_owner == 0x8c03cf60u)
+	{	/* tests: functions called while the fighters are drawn, with their caller */
+		static struct { u32 a, p; u64 n; } tab[256];
+		static u64 total;
+		const u32 p1 = depth >= 2 ? call_stack[depth - 2] : 0;
+		int k;
+		for (k = 0; k < 256 && tab[k].n && !(tab[k].a == a && tab[k].p == p1); k++)
+			;
+		if (k < 256)
+			tab[k].a = a, tab[k].p = p1, tab[k].n++;
+		if (++total == 20000 || total == 300000)
+		{
+			printf("calllog after %llu calls:\n", (unsigned long long)total);
+			for (k = 0; k < 256 && tab[k].n; k++)
+				printf("  %08x <- %08x  x%llu\n", tab[k].a, tab[k].p, (unsigned long long)tab[k].n);
+		}
+	}
+	if (a == 0x8c03cf60u && getenv("M1_CF60LOG"))
+	{	/* tests: the fighter drawer's arguments */
+		static u64 n;
+		if (n++ < 400 && (n % 4 == 0 || n < 16))
+			printf("cf60 %llu r4 %08x r5 %08x r6 %08x r7 %08x pr %08x\n", (unsigned long long)n, c->r[4], c->r[5], c->r[6], c->r[7], c->pr);
+	}
 	const u8 saved_class = m1_2d_class;
 	const u8 saved_stage = m1_stage_draw;
 	const u32 saved_owner = m1_draw_owner;
+	const u8 saved_player = m1_draw_player;
+	if (a == 0x8c03cf60u)
+		m1_draw_player = c->pr == 0x8c03edbcu ? 1 : c->pr == 0x8c03ee22u ? 2 : 0;	/* render_scene draws P1 then P2 (M1_CF60LOG) */
 	if (depth >= 2 && call_stack[depth - 2] == 0x8c03ed00u)
 		m1_draw_owner = a;	/* a direct child of render_scene */
 	if (!m1_stage_draw && (a == 0x8c03b4e0u || a == 0x8c03bb44u || a == 0x8c03bd7eu))
@@ -582,10 +622,50 @@ void sh4_call(SH4 *c, u32 a)
 			printf("\n");
 		}
 	}
+	/* VR: the fighter projector 0x8C03C998 works in place on 16-byte vertices (r4, count r5):
+	   x, y, z -> x / z + 320, y / z + 240, 1 / z; a vertex with z <= 0 gets x * k, y * k, k with
+	   k = its constant (infinity), so fighter parts behind the game camera vanished in the headset
+	   (polygons with infinite corners are dropped). Here those vertices are written finite with a
+	   NEGATIVE 1/w instead, as vr_mesh_behind does for the stage: the flat picture still drops
+	   them, the eyes rebuild them. */
+	enum { FB_MAX = 4096 };
+	static float fb_in[FB_MAX][3];
+	static u32 fb_idx[FB_MAX];
+	u32 fb_n = 0;
+	const u32 fb_buf = c->r[4], fb_count = c->r[5];
+	if (a == 0x8c03c998u && vr_behind_on() && (s32)fb_count > 0)
+		for (u32 i = 0; i < fb_count && fb_n < FB_MAX; i++)
+		{
+			float v[3];
+			for (int k = 0; k < 3; k++)
+			{
+				const u32 u = rd32(fb_buf + 16 * i + 4 * k);
+				memcpy(&v[k], &u, 4);
+			}
+			if (!(v[2] > 0))
+				fb_idx[fb_n] = i, memcpy(fb_in[fb_n], v, sizeof(v)), fb_n++;
+		}
 	if (a == 0x8c0f3d46u)
 		online_menu(c, f);	/* main menu: the Online Versus entry and lobby (online.c) */
 	else if (!costume_call(c, a, f))
 		f(c);
+	for (u32 j = 0; j < fb_n; j++)
+	{
+		float cx, cy;
+		{
+			const u32 u0 = rd32(0x8c03c9e0u), u1 = rd32(0x8c03c9e4u);
+			memcpy(&cx, &u0, 4), memcpy(&cy, &u1, 4);
+		}
+		const float *v = fb_in[j];
+		const float Z = v[2] > -1e-4f ? -1e-4f : v[2];
+		const float r[3] = { v[0] / Z + cx, v[1] / Z + cy, 1 / Z };
+		for (int k = 0; k < 3; k++)
+		{
+			u32 u;
+			memcpy(&u, &r[k], 4);
+			wr32(fb_buf + 16 * fb_idx[j] + 4 * k, u);
+		}
+	}
 	if (a == 0x8c03a9ccu && vr_behind_on())
 		vr_mesh_behind(c, out, in5, n);
 	else if (a == 0x8c03a9ccu && c->r[0] == 0)
@@ -601,10 +681,18 @@ void sh4_call(SH4 *c, u32 a)
 			memcpy(&m1_cam[i], &u, 4);
 		}
 		m1_cam_seq++;
+		if (getenv("M1_CAMLOG"))
+		{	/* tests: every camera call: caller, matrix pointer, camera position */
+			static u32 last_pr;
+			printf("cam call pr %08x ptr %08x t %.3f %.3f %.3f r0 %.3f %.3f %.3f\n", c->pr, out,
+				   m1_cam[12], m1_cam[13], m1_cam[14], m1_cam[0], m1_cam[1], m1_cam[2]);
+			last_pr = c->pr;
+		}
 	}
 	m1_2d_class = saved_class;
 	m1_stage_draw = saved_stage;
 	m1_draw_owner = saved_owner;
+	m1_draw_player = saved_player;
 	m1_2d_group = saved_group;
 	depth--;
 }
@@ -756,6 +844,9 @@ static void single_copy(int argc, char **argv)
 static int m1_main(int argc, char **argv);
 #ifdef _WIN32
 int main(int argc, char **argv) { return m1_main(argc, argv); }	/* 64 MB stack: linked with --stack */
+#elif defined(__ANDROID__)
+/* Quest: android_main.c starts this on a 64 MB stack */
+int m1_android_run(int argc, char **argv) { return m1_main(argc, argv); }
 #else
 /* the game runs on a 64 MB stack, as on Windows (the main thread's is 8 MB by default) */
 static int main_argc;

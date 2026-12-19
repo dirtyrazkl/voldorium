@@ -22,7 +22,16 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #endif
-#ifdef _WIN32
+#if defined(__ANDROID__)
+/* Quest standalone: the OpenXR loader in the APK, EGL + OpenGL ES (android_main.c, sdl_android.c) */
+#include <jni.h>
+#include <unistd.h>
+#include <EGL/egl.h>
+#define XR_USE_PLATFORM_ANDROID 1
+#define XR_USE_GRAPHICS_API_OPENGL_ES 1
+extern JavaVM *m1_android_vm;
+extern jobject m1_android_activity;
+#elif defined(_WIN32)
 #define XR_USE_PLATFORM_WIN32 1          /* XrGraphicsBindingOpenGLWin32KHR */
 #else
 /* Minimal forward declarations of the X11/GLX handle types openxr_platform.h uses for
@@ -35,7 +44,9 @@ typedef char *GLXContext;            /* glx.h     -- pointer handle */
 #define XR_USE_PLATFORM_XLIB 1           /* XrGraphicsBindingOpenGLXlibKHR */
 #endif
 
+#if !defined(__ANDROID__)
 #define XR_USE_GRAPHICS_API_OPENGL 1     /* XrSwapchainImageOpenGLKHR        */
+#endif
 
 /* ---- Xlib/GLX handles (Linux only) -----------------------------------------
    SDL owns the window and GL context; Monado (WiVRn) wants their real handles in the session
@@ -47,7 +58,7 @@ typedef char *GLXContext;            /* glx.h     -- pointer handle */
 
 #include "xr/openxr_platform.h"
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 typedef Display *(*xgld_glGetCurrentDisplayT)(void);
 typedef unsigned long (*xgld_GLXGetCurrentDrawableT)(void);
 static xgld_glGetCurrentDisplayT   gl_get_current_display;
@@ -161,7 +172,7 @@ static int xri_sdl_x11_info(void *win, void **out_disp, unsigned long *out_win)
 }
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 /* The window's wl_display* / wl_surface*, via SDL_GetWindowWMInfo dlsym'd from libSDL2.
    SDL_SysWMinfo layout on 64-bit Linux: version bytes at 0..1, subsystem int at +4,
    union at +8: wayland.display at +8, wayland.surface at +16 (SDL_SYSWM_WAYLAND = 6;
@@ -247,6 +258,9 @@ typedef struct {
     GLuint    ms_fbo, ms_col, ms_ds;	/* anti-aliasing: multisampled eye buffer (xr_eye_msaa) */
     int       ms_n;             /* its samples (0: none made) */
     int       ms_dirty;         /* drawn into since the last resolve */
+    GLuint    rt_fbo[8], rt_ds;	/* Quest anti-aliasing: one framebuffer per swapchain image, samples in tile memory */
+    int       rt_n;             /* their samples (0: none made) */
+    GLuint    cur_fbo;          /* the framebuffer the eye is drawn into this frame */
 } XrvView;
 static int xri_sc_format;	/* the swapchain's GL format (the multisampled buffer matches it) */
 
@@ -364,7 +378,7 @@ static void *xri_load_path(const char *path) {
    Per-eye parallax comes free from the poses xrLocateViews returns. If the
    shader init fails we keep the old straight-blit path as a fallback. */
 #include <math.h>
-static double xr_now(void);
+double xr_now(void);
 int xr_eye_msaa(void);
 static void xr_timing(double waited, long long period_ns);
 
@@ -417,14 +431,26 @@ static void xrm_model(xrm4 *o, float cx, float cy, float cz, float sx, float sy)
 static GLuint xri_screen_prog = 0, xri_screen_vao = 0;
 static GLint  xri_u_mvp = -1, xri_u_tex = -1, xri_u_solid = -1;
 static int    xri_screen_ok = 0;
+#if defined(__ANDROID__)
+static void xri_mv_create(PFN_xrCreateSwapchain create, uint32_t nviews);	/* multiview (below) */
+static int xri_mv_used;	/* this frame's eyes went to the multiview swapchain */
+static XrSwapchain xri_mv_sc;
+static int xri_mv_w, xri_mv_h;
+#endif
 
 /* MR passthrough (Meta runtimes only; WiVRn/Monado leave it off) */
 static XrPassthroughFB      xri_pt;
 static XrPassthroughLayerFB xri_ptlayer;
-static int xri_pt_ok = 0, xri_want_pt = 0;
+static int xri_want_floor = 0;
+static int xri_pt_ok = 0, xri_want_pt = 0, xri_want_perf = 0, xri_want_thread = 0, xri_want_hz = 0;
+static int xri_pt_running = 0;	/* the camera feed + its layer are running (only in MR / ROOM) */
+static void xri_pt_set(int on);
+static void xri_srgb_raw(void);
+static int xr_msaa;
 static int xri_has_alpha_blend = 0;	/* runtime offers XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND */
+extern int xr3d_mr;	/* MR on (below) */
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(M1_GLES)
 #define XR_GLSL_VS \
     "#version 300 es\nprecision highp float;\n" \
     "in vec2 aPos; in vec2 aUV; out vec2 vUV; uniform mat4 uMVP;\n" \
@@ -522,6 +548,9 @@ int xr_init(void *window, void *gl_context) {
 #ifdef _WIN32
     const char *loader_names[] = { "openxr_loader.dll", "openxr.dll" };
     int nl = 2;
+#elif defined(__ANDROID__)
+    const char *loader_names[] = { "libopenxr_loader.so" };
+    int nl = 1;
 #else
     const char *loader_names[] = { "libopenxr_loader.so.1", "libopenxr_loader.so", "libopenxr.so" };
     int nl = 3;
@@ -551,6 +580,20 @@ int xr_init(void *window, void *gl_context) {
         if (xri_resolve(&gipa_fn, "xrGetInstanceProcAddr")) { printf("xr: loader has no xrGetInstanceProcAddr\n"); xr_ready = -1; return -1; }
     }
     xri_GIPA = (PFN_xrGetInstanceProcAddr)gipa_fn;
+#if defined(__ANDROID__)
+    {
+        /* the Android loader needs the Java VM and the activity before anything else */
+        PFN_xrInitializeLoaderKHR li_fn = NULL;
+        xri_GIPA(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction *)&li_fn);
+        if (li_fn) {
+            XrLoaderInitInfoAndroidKHR li = { XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR };
+            li.applicationVM = m1_android_vm;
+            li.applicationContext = m1_android_activity;
+            XrResult lr = li_fn((const XrLoaderInitInfoBaseHeaderKHR *)&li);
+            printf("xr: loader init (Android) -> %d\n", (int)lr);
+        }
+    }
+#endif
 
     /* Resolve xrCreateInstance from the same library */
     void *ci_fn = NULL;
@@ -566,12 +609,27 @@ int xr_init(void *window, void *gl_context) {
     ic.applicationInfo.engineVersion = XR_MAKE_VERSION(1, 0, 0);
     ic.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
 
-    const char *ext_names[2] = { "XR_KHR_opengl_enable", "XR_FB_passthrough" };
-    ic.enabledExtensionCount = 1;
+#if defined(__ANDROID__)
+    const char *ext_names[8] = { "XR_KHR_opengl_es_enable", "XR_KHR_android_create_instance" };
+    const uint32_t ext_base = 2;
+    XrInstanceCreateInfoAndroidKHR aci = { XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR };
+    aci.applicationVM = m1_android_vm;
+    aci.applicationActivity = m1_android_activity;
+    ic.next = &aci;
+    /* optional, enabled when the runtime lists them: passthrough (MR), CPU/GPU clock levels,
+       the render thread hint (Meta on Quest) */
+    static const char *const ext_opt[] = { "XR_FB_passthrough", "XR_EXT_performance_settings", "XR_KHR_android_thread_settings",
+                                           "XR_FB_display_refresh_rate", "XR_EXT_local_floor" };
+#else
+    const char *ext_names[4] = { "XR_KHR_opengl_enable" };
+    const uint32_t ext_base = 1;
+    static const char *const ext_opt[] = { "XR_FB_passthrough", "XR_EXT_local_floor" };
+#endif
+    ic.enabledExtensionCount = ext_base;
     ic.enabledExtensionNames = ext_names;
 
-    /* Probe for FB passthrough (Quest/Meta runtimes): only enable the second
-       slot when the runtime actually lists it, else CreateInstance fails. */
+    /* Probe for the optional extensions: enable only what the runtime lists, else
+       CreateInstance fails. */
     {
         PFN_xrVoidFunction ef = NULL;
         xri_GIPA(NULL, "xrEnumerateInstanceExtensionProperties", &ef);
@@ -580,20 +638,22 @@ int xr_init(void *window, void *gl_context) {
             uint32_t cnt = 0;
             XrResult pr = e(NULL, 0, &cnt, NULL);   /* capacity query */
             if ((pr == XR_SUCCESS || pr == XR_ERROR_SIZE_INSUFFICIENT) && cnt > 0) {
-                if (cnt > 128) cnt = 128;
-                XrExtensionProperties probe[128];
+                XrExtensionProperties *probe = calloc(cnt, sizeof(*probe));
                 for (uint32_t k = 0; k < cnt; k++) probe[k].type = XR_TYPE_EXTENSION_PROPERTIES;
-                pr = e(NULL, cnt, &cnt, probe);
-                if (pr == XR_SUCCESS) {
-                    for (uint32_t k = 0; k < cnt; k++) {
-                        if (!strcmp(probe[k].extensionName, "XR_FB_passthrough")) {
-                            ic.enabledExtensionCount = 2;
-                            xri_want_pt = 1;
-                            printf("xr: runtime lists XR_FB_passthrough\n");
-                            break;
+                pr = probe ? e(NULL, cnt, &cnt, probe) : XR_ERROR_OUT_OF_MEMORY;
+                for (uint32_t k = 0; pr == XR_SUCCESS && k < cnt; k++)
+                    for (size_t o = 0; o < sizeof(ext_opt) / sizeof(ext_opt[0]); o++)
+                        if (!strcmp(probe[k].extensionName, ext_opt[o])) {
+                            ext_names[ic.enabledExtensionCount++] = ext_opt[o];
+                            const char *nm = ext_opt[o];
+                            if (!strcmp(nm, "XR_FB_passthrough")) xri_want_pt = 1;
+                            if (!strcmp(nm, "XR_EXT_performance_settings")) xri_want_perf = 1;
+                            if (!strcmp(nm, "XR_KHR_android_thread_settings")) xri_want_thread = 1;
+                            if (!strcmp(nm, "XR_FB_display_refresh_rate")) xri_want_hz = 1;
+                            if (!strcmp(nm, "XR_EXT_local_floor")) xri_want_floor = 1;
+                            printf("xr: runtime lists %s\n", ext_opt[o]);
                         }
-                    }
-                }
+                free(probe);
             }
         }
     }
@@ -705,7 +765,31 @@ int xr_init(void *window, void *gl_context) {
     if (vr != XR_SUCCESS) { xr_ready = -1; return -1; }
 
     /* Create the session */
-#ifdef _WIN32
+#if defined(__ANDROID__)
+    /* EGL context of sdl_android.c (current on this thread) */
+    {
+        PFN_xrVoidFunction grf = NULL;
+        if (!xri_GIPA(xri_instance, "xrGetOpenGLESGraphicsRequirementsKHR", &grf) && grf) {
+            XrGraphicsRequirementsOpenGLESKHR glreq = { XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR };
+            ((PFN_xrGetOpenGLESGraphicsRequirementsKHR)grf)(xri_instance, xri_system, &glreq);
+        }
+    }
+    (void)window, (void)gl_context;
+    XrGraphicsBindingOpenGLESAndroidKHR gl_bind = { XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR };
+    gl_bind.display = eglGetCurrentDisplay();
+    gl_bind.context = eglGetCurrentContext();
+    {
+        EGLint cid = 0, n = 0;
+        eglQueryContext(gl_bind.display, gl_bind.context, EGL_CONFIG_ID, &cid);
+        const EGLint ca[] = { EGL_CONFIG_ID, cid, EGL_NONE };
+        eglChooseConfig(gl_bind.display, ca, &gl_bind.config, 1, &n);
+    }
+    printf("xr: EGL binding (display %p, context %p, config %p)\n", (void *)gl_bind.display, (void *)gl_bind.context, (void *)gl_bind.config);
+    XrSessionCreateInfo sc = {0};
+    sc.type = XR_TYPE_SESSION_CREATE_INFO;
+    sc.next = &gl_bind;
+    sc.systemId = xri_system;
+#elif defined(_WIN32)
     XrGraphicsBindingOpenGLWin32KHR gl_bind = {0};
     gl_bind.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR;
     gl_bind.hDC   = (HDC)0;        /* SDL window's DC -- could use wglGetCurrentDC() */
@@ -724,7 +808,7 @@ int xr_init(void *window, void *gl_context) {
        (type 1000023003: wl_display + wl_surface). Xlib/GLX stays as the fallback for
        X11 windows. `bind` wins over &gl_bind at xrCreateSession below. */
     void *bind = 0;
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     {
         void *wd = 0, *ws = 0;
         if (xri_sdl_wayland_info(window, &wd, &ws) == 0 && wd && ws) {
@@ -740,7 +824,7 @@ int xr_init(void *window, void *gl_context) {
 #endif
     XrGraphicsBindingOpenGLXlibKHR gl_bind = {0};
     gl_bind.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR;
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
     const int gxfr = bind ? 0 : xri_glx_fill(&gl_bind, window);
     gl_bind.glxContext = (GLXContext)gl_context;
     printf("xr: Xlib binding %s (display %p, drawable %lu)\n", gxfr ? "fill FAILED" : "filled",
@@ -771,6 +855,28 @@ int xr_init(void *window, void *gl_context) {
         xr_ready = -1; return -1;
     }
 
+#if defined(__ANDROID__)
+    /* the Meta runtime begins a session only once it is READY (the headset worn and awake) */
+    {
+        PFN_xrPollEvent pe = NULL;
+        xri_GIPA(xri_instance, "xrPollEvent", (PFN_xrVoidFunction *)&pe);
+        int ready = 0, waited = 0;
+        printf("xr: waiting for the session to become ready (put the headset on)\n");
+        while (pe && !ready) {
+            XrEventDataBuffer ev = { XR_TYPE_EVENT_DATA_BUFFER };
+            if (pe(xri_instance, &ev) == XR_SUCCESS) {
+                if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+                    const XrSessionState st = ((const XrEventDataSessionStateChanged *)&ev)->state;
+                    printf("xr: session state %d\n", (int)st);
+                    ready = st == XR_SESSION_STATE_READY;
+                }
+                continue;
+            }
+            usleep(10000);
+            if (++waited % 1000 == 0) printf("xr: still waiting for READY (%d s)\n", waited / 100);
+        }
+    }
+#endif
     /* Transition session IDLE -> READY so Monado composites frames */
     XrSessionBeginInfo bi = {0};
     bi.type = XR_TYPE_SESSION_BEGIN_INFO;
@@ -793,9 +899,20 @@ int xr_init(void *window, void *gl_context) {
     if (res != XR_SUCCESS) { xr_ready = -1; return -1; }
     /* the STAGE space too: its origin lies on the real floor (the Quest's boundary), so VR ROOM
        can stand the fighters on it */
-    rsc.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
-    if (xri_CreateRefSpace(xri_session, &rsc, &xri_stageSpace) != XR_SUCCESS)
-        xri_stageSpace = XR_NULL_HANDLE, printf("xr: no STAGE space (VR ROOM: floor 1.6 m below the head)\n");
+    /* better: LOCAL_FLOOR (XR_EXT_local_floor), the runtime's own floor under the head, also without
+       a boundary */
+    xri_stageSpace = XR_NULL_HANDLE;
+    if (xri_want_floor) {
+        rsc.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR;
+        if (xri_CreateRefSpace(xri_session, &rsc, &xri_stageSpace) == XR_SUCCESS) printf("xr: floor from LOCAL_FLOOR\n");
+        else xri_stageSpace = XR_NULL_HANDLE;
+    }
+    if (!xri_stageSpace) {
+        rsc.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+        if (xri_CreateRefSpace(xri_session, &rsc, &xri_stageSpace) != XR_SUCCESS)
+            xri_stageSpace = XR_NULL_HANDLE, printf("xr: no STAGE space (VR ROOM: floor 1.6 m below the head)\n");
+        else printf("xr: floor from STAGE\n");
+    }
 
     /* Resolve xrCreateSwapchain via session GI */
     PFN_xrVoidFunction csf = NULL;
@@ -805,7 +922,7 @@ int xr_init(void *window, void *gl_context) {
     /* Enumerate the instance's swapchain formats once. This header declares it as a
        session-level function; call it with the session, fall back to the instance on
        failure (spec says instance-level in openxr.h upstream). */
-    int64_t sc_formats[16];
+    int64_t sc_formats[256];	/* the Quest offers more than 64 */
     uint32_t nfmt = 0;
     {
         PFN_xrVoidFunction fnsf = NULL;
@@ -815,18 +932,20 @@ int xr_init(void *window, void *gl_context) {
         XrResult fr = -9; /* never-success sentinel */
         if (e) {
             fr = e(xri_session, 0, &cnt, NULL);          /* capacity query */
-            if ((fr == XR_SUCCESS || fr == XR_ERROR_SIZE_INSUFFICIENT) && cnt > 16)
-                cnt = 16;
+            if ((fr == XR_SUCCESS || fr == XR_ERROR_SIZE_INSUFFICIENT) && cnt > 256)
+                cnt = 256;
             if (cnt == 0) {
                 /* some runtimes want the instance handle (upstream spec signature) */
                 cnt = 0; fr = e(xri_instance, 0, &cnt, NULL);
-                if ((fr == XR_SUCCESS || fr == XR_ERROR_SIZE_INSUFFICIENT) && cnt > 16)
-                    cnt = 16;
+                if ((fr == XR_SUCCESS || fr == XR_ERROR_SIZE_INSUFFICIENT) && cnt > 256)
+                    cnt = 256;
             }
         }
         if (e && cnt > 0) {
-            e(xri_session, cnt, &cnt, sc_formats);
-            nfmt = cnt;
+            const uint32_t capf = cnt;
+            if (e(xri_session, capf, &cnt, sc_formats) != XR_SUCCESS)	/* more than fit: keep what came */
+                cnt = 0;
+            nfmt = cnt > capf ? capf : cnt;
         }
         /* the game's colours are sRGB values and are written as they are (no GL_FRAMEBUFFER_SRGB):
            an sRGB swapchain (GL_SRGB8_ALPHA8 0x8C43) shows them right; a linear one (GL_RGBA8)
@@ -848,6 +967,19 @@ int xr_init(void *window, void *gl_context) {
         XrvView *v = &xri_views[i];
         v->w = xrv[i].recommendedImageRectWidth;
         v->h = xrv[i].recommendedImageRectHeight;
+        {
+            /* eye picture size: M1_XR_EYESCALE (fraction of the runtime's suggestion, default 1) */
+            float es = 1.0f;	/* (0.75 on the Quest looked clearly blurry: user 2026-12-17) */
+            if (getenv("M1_XR_EYESCALE")) es = (float)atof(getenv("M1_XR_EYESCALE"));
+            if (es < 0.3f) es = 0.3f;
+            if (es > 2.0f) es = 2.0f;
+            v->w = ((int)(v->w * es) + 7) & ~7;
+            v->h = ((int)(v->h * es) + 7) & ~7;
+            if (v->w > (int)xrv[i].maxImageRectWidth) v->w = xrv[i].maxImageRectWidth;
+            if (v->h > (int)xrv[i].maxImageRectHeight) v->h = xrv[i].maxImageRectHeight;
+            if (i == 0) printf("xr: eye pictures %dx%d (%.2f of %ux%u)\n", v->w, v->h, es,
+                               xrv[i].recommendedImageRectWidth, xrv[i].recommendedImageRectHeight);
+        }
 
         XrSwapchainCreateInfo scc = {0};
         scc.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
@@ -881,8 +1013,14 @@ int xr_init(void *window, void *gl_context) {
         if (vr != XR_SUCCESS && vr != XR_ERROR_SIZE_INSUFFICIENT) { xr_ready = -1; return -1; }
 
         /* Enumerate with array */
+        if (imgCount > 8) imgCount = 8;
+#if defined(__ANDROID__)
+        XrSwapchainImageOpenGLESKHR imgs[8];
+        for (uint32_t j = 0; j < imgCount; j++) imgs[j].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR;
+#else
         XrSwapchainImageOpenGLKHR imgs[8];
         for (uint32_t j = 0; j < imgCount; j++) imgs[j].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+#endif
         vr = xri_EnumSCImages(v->handle, imgCount, &imgCount, (XrSwapchainImageBaseHeader*)imgs);
         if (vr != XR_SUCCESS) { xr_ready = -1; return -1; }
 
@@ -899,6 +1037,9 @@ int xr_init(void *window, void *gl_context) {
         glBindFramebuffer(GL_FRAMEBUFFER, v->fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, v->tex, 0);
     }
+#if defined(__ANDROID__)
+    xri_mv_create(xr_CreateSwapchain_inst, cap);
+#endif
 
 
     /* MR passthrough: create + start the camera feed and its layer, but only
@@ -912,17 +1053,58 @@ int xr_init(void *window, void *gl_context) {
             XrPassthroughCreateInfoFB pci = {.type = XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
             XrResult pr = ((PFN_xrCreatePassthroughFB)f1)(xri_session, &pci, &xri_pt);
             if (pr == XR_SUCCESS) {
-                ((PFN_xrPassthroughStartFB)f2)(xri_pt);
+                /* not started here: the camera feed costs the headset time, so it runs only
+                   while MR / ROOM is on (xri_pt_set) */
                 XrPassthroughLayerCreateInfoFB lci = {0};
                 lci.type = XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB;
                 lci.passthrough = xri_pt;
-                lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_PROJECTED_FB;
+                lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;	/* the whole room (PROJECTED shows it only on app-given meshes: nothing) */
                 pr = ((PFN_xrCreatePassthroughLayerFB)f3)(xri_session, &lci, &xri_ptlayer);
                 if (pr == XR_SUCCESS) { xri_pt_ok = 1; printf("xr: MR passthrough ON\n"); }
                 else printf("xr: passthrough layer failed (%d)\n", (int)pr);
             } else printf("xr: passthrough create failed (%d)\n", (int)pr);
         }
     }
+
+#if defined(__ANDROID__)
+    /* Quest: ask for the high sustained CPU / GPU clock levels (apps get low ones otherwise) and
+       name this thread (game + drawing) the render thread, so it gets a big core and priority.
+       M1_XR_PERF=0: leave the levels to the runtime. */
+    if (xri_want_perf && !(getenv("M1_XR_PERF") && !atoi(getenv("M1_XR_PERF")))) {
+        PFN_xrPerfSettingsSetPerformanceLevelEXT ps = NULL;
+        xri_GIPA(xri_instance, "xrPerfSettingsSetPerformanceLevelEXT", (PFN_xrVoidFunction *)&ps);
+        if (ps) {
+            const XrResult a = ps(xri_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            const XrResult b = ps(xri_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            printf("xr: CPU / GPU levels sustained high (%d %d)\n", (int)a, (int)b);
+        }
+    }
+    /* display rate: 120 Hz by default, so the game's 60 frames fall on every second refresh and a
+       slow frame costs 8 ms, not a whole 72 Hz period (M1_XR_HZ=72/80/90/120) */
+    if (xri_want_hz) {
+        PFN_xrEnumerateDisplayRefreshRatesFB en = NULL;
+        PFN_xrRequestDisplayRefreshRateFB rq = NULL;
+        xri_GIPA(xri_instance, "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction *)&en);
+        xri_GIPA(xri_instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction *)&rq);
+        float rates[16]; uint32_t nr = 0;
+        const float want = getenv("M1_XR_HZ") ? (float)atof(getenv("M1_XR_HZ")) : 120.0f;
+        if (en && rq && en(xri_session, 16, &nr, rates) == XR_SUCCESS) {
+            float pick = 0;
+            printf("xr: display rates");
+            for (uint32_t k = 0; k < nr; k++) {
+                printf(" %.0f", rates[k]);
+                if (fabsf(rates[k] - want) < 0.5f) pick = rates[k];
+            }
+            printf("\n");
+            if (pick > 0) printf("xr: display rate %.0f Hz requested (%d)\n", pick, (int)rq(xri_session, pick));
+        }
+    }
+    if (xri_want_thread) {
+        PFN_xrSetAndroidApplicationThreadKHR th = NULL;
+        xri_GIPA(xri_instance, "xrSetAndroidApplicationThreadKHR", (PFN_xrVoidFunction *)&th);
+        if (th) printf("xr: render thread hint %d\n", (int)th(xri_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, gettid()));
+    }
+#endif
 
     /* cinema-screen renderer (the GL context is current here) */
     xri_screen_ok = xr_screen_init();
@@ -951,7 +1133,7 @@ int xr_init(void *window, void *gl_context) {
 #include <fcntl.h>
 
 struct xrv_feed { uint32_t magic; uint16_t btn[2]; int8_t ax[2], ay[2]; uint32_t seq; };
-#define XRIN_FEED "/dev/shm/vold-pad"
+#define XRIN_FEED (getenv("M1_PAD_FEED") ? getenv("M1_PAD_FEED") : "/dev/shm/vold-pad")	/* Quest: the app folder */
 #define XRIN_MAGIC 0x564f5044u /* same as maple.c's PAD_FEED_MAGIC */
 
 enum { XA_A, XA_B, XA_X, XA_Y, XA_MENU, XA_LCLICK, XA_RCLICK,	/* boolean */
@@ -1196,6 +1378,7 @@ static void xr_present_inner(unsigned tex, int rw, int rh);
    a coloured box that followed the head.) */
 void xr_present(unsigned tex, int rw, int rh) {
     if (!xri_session || !xri_swapReady) return;
+    xri_srgb_raw();
     GLint prog, vao, active, tex0, dfb, rfb, vp[4];
     GLfloat cc[4];
     glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -1305,7 +1488,7 @@ static void xr_present_inner(unsigned tex, int rw, int rh) {
             /* Draw the game frame onto the world-space screen quad from this
                eye's viewpoint -- real parallax, comfortable size/position. */
             glViewport(0, 0, (GLint)v->w, (GLint)v->h);
-            if (xri_pt_ok) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);  /* transparent: camera shows through */
+            if (xri_pt_ok && xr3d_mr) glClearColor(0.0f, 0.0f, 0.0f, 0.0f);  /* transparent: camera shows through */
             else           glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
 
@@ -1367,24 +1550,28 @@ static void xr_present_inner(unsigned tex, int rw, int rh) {
 
     /* Projection layer, plus the passthrough layer last when MR is on (Meta
        composites it over the projection; WiVRn/Monado never reach here). */
+    /* Meta (XR_FB_passthrough): the camera layer goes UNDER the projection, which blends by its
+       alpha; the blend mode stays OPAQUE. Runtimes with ALPHA_BLEND (WiVRn) use that instead. */
     XrCompositionLayerPassthroughFB ptly = {0};
     const XrCompositionLayerBaseHeader *layers[2];
     int nl = 0;
-    layers[nl++] = (XrCompositionLayerBaseHeader*)&proj;
-    if (xri_pt_ok) {
+    xri_pt_set(xri_pt_ok && xr3d_mr);
+    const int pt_on = xri_pt_ok && xr3d_mr;
+    if (pt_on) {
         ptly.type = XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB;
         ptly.next = NULL;
-        ptly.flags = 0;
-        ptly.space = xri_refSpace;
+        ptly.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        ptly.space = XR_NULL_HANDLE;
         ptly.layerHandle = xri_ptlayer;
         layers[nl++] = (XrCompositionLayerBaseHeader*)&ptly;
+        proj.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     }
+    layers[nl++] = (XrCompositionLayerBaseHeader*)&proj;
 
     /* End frame */
     XrFrameEndInfo ei = {.type = XR_TYPE_FRAME_END_INFO};
     ei.displayTime = fs.predictedDisplayTime;
-    ei.environmentBlendMode = xri_pt_ok ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
-                                        : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     ei.layerCount = nl;
     ei.layers = layers;
 
@@ -1416,6 +1603,7 @@ static struct {
 } xr3;
 
 float xr3d_scale = 1.0f;              /* metres per game unit: the game works in metres (M1_XR_SCALE overrides) */
+static float xr3_room_lift;	/* VR ROOM: fighters raised by the player (m, right stick) */
 static float xr3_yaw, xr3_pos[3];     /* where the game camera sits in the room: head position and facing */
 static int   xr3_centered, xr3_wait;  /* 0: take them from the head after 45 focused frames */
 
@@ -1449,10 +1637,11 @@ static const char *const xr_view_names[4] = { "flat", "3d", "mr", "room" };
    second, the time spent blocked in xrWaitFrame and the sound queue's underruns / dropped samples */
 #include <time.h>
 unsigned long long aica_underruns(void), aica_dropped(void);
-static double xr_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+double xr_t_eyes;	/* render.c: time spent in the eye pass */
+double xr_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void xr_timing(double waited, long long period_ns)
 {
-    static double t0, wsum, wmax;
+    static double t0, wsum, wmax, e0;
     static int n;
     static unsigned long long u0, d0;
     const double now = xr_now();
@@ -1460,10 +1649,12 @@ static void xr_timing(double waited, long long period_ns)
     n++, wsum += waited;
     if (waited > wmax) wmax = waited;
     if (now - t0 >= 10) {
-        printf("xr: timing headset %.1f Hz, game %.1f frames/s, WaitFrame mean %.1f max %.1f ms, sound underruns %llu dropped %llu\n",
+        const double busy = (now - t0 - wsum) / n * 1e3, eyes = xr_t_eyes - e0 > 0 ? (xr_t_eyes - e0 - wsum) / n * 1e3 : 0;	/* the eye pass holds the wait */
+        printf("xr: timing headset %.1f Hz, game %.1f frames/s, WaitFrame mean %.1f max %.1f ms, sound underruns %llu dropped %llu; "
+               "per frame: eyes %.1f ms, game + rest %.1f ms\n",
                period_ns > 0 ? 1e9 / period_ns : 0, n / (now - t0), wsum / n * 1e3, wmax * 1e3,
-               aica_underruns() - u0, aica_dropped() - d0);
-        t0 = now, n = 0, wsum = wmax = 0, u0 = aica_underruns(), d0 = aica_dropped();
+               aica_underruns() - u0, aica_dropped() - d0, eyes, busy - eyes);
+        t0 = now, n = 0, wsum = wmax = 0, u0 = aica_underruns(), d0 = aica_dropped(), e0 = xr_t_eyes;
     }
 }
 
@@ -1522,11 +1713,56 @@ int xr_frame_begin(void)
     if (vr != XR_SUCCESS) { printf("xr: BeginFrame %d\n", vr); return 0; }
     xr3.active = 1;
     xr_input_poll();
+    {
+        /* speed test (M1_XR_BENCH=1): every 8 s one setting changes, logged with the time, so the
+           runtime's GPU time per frame (logcat VrApi "App=") shows what each one costs */
+        static int bench = -1, cur = -1;
+        static double t0;
+        extern int xr3d_shadows, xr3d_aniso;
+        if (bench < 0) bench = getenv("M1_XR_BENCH") && atoi(getenv("M1_XR_BENCH"));
+        if (bench) {
+            static const struct { int msaa, shadows, aniso; const char *name; } cf[] = {
+                { 4, 1, 8, "normal (MSAA 4, shadows, aniso 8)" }, { 0, 1, 8, "MSAA off" }, { 2, 1, 8, "MSAA 2" },
+                { 4, 0, 8, "shadows off" }, { 4, 1, 1, "aniso off" }, { 0, 0, 1, "all three off" } };
+            const double now = xr_now();
+            if (!t0) t0 = now;
+            const int k = (int)((now - t0) / 8) % 6;
+            if (k != cur) {
+                cur = k;
+                xr_msaa = cf[k].msaa, xr3d_shadows = cf[k].shadows, xr3d_aniso = cf[k].aniso;
+                printf("bench: %s\n", cf[k].name);
+            }
+        }
+    }
 
     /* right stick left/right: turn the world (about 90 degrees a second at full tilt) */
     {
         const float x = xr_in_rstick[0];
         if (fabsf(x) > 0.3f) xr3_yaw += x * 0.026f;	/* stick right: the stage turns right (user asked) */
+    }
+    /* VR ROOM: right stick up/down raises / lowers the fighters onto the real floor (a fine
+       adjustment, about 25 cm a second; saved as [vr] room_lift) */
+    if (xr_room_active()) {
+        static int loaded, moving;
+        if (!loaded) {
+            loaded = 1;
+            const char *v = getenv("M1_XR_ROOM_LIFT") ? getenv("M1_XR_ROOM_LIFT") : config_get("vr", "room_lift");
+            if (v) xr3_room_lift = (float)atof(v);
+        }
+        const float y = xr_in_rstick[1];
+        if (fabsf(y) > 0.3f) {
+            xr3_room_lift += y * 0.0042f;
+            if (xr3_room_lift > 1.5f) xr3_room_lift = 1.5f;
+            if (xr3_room_lift < -1.5f) xr3_room_lift = -1.5f;
+            moving = 1;
+        } else if (moving) {
+            moving = 0;
+            char b[16];
+            snprintf(b, sizeof(b), "%.3f", xr3_room_lift);
+            config_set("vr", "room_lift", b);
+            config_save();
+            printf("xr3d: fighters raised %.2f m (saved)\n", xr3_room_lift);
+        }
     }
     /* right stick up/down: world scale, about 2x per second at full tilt */
     if (!xr_room_active()) {
@@ -1575,6 +1811,20 @@ int xr_frame_begin(void)
                    xr3_pos[0], xr3_pos[1], xr3_pos[2], xr3_yaw * 57.29578f);
         }
     }
+    /* VR ROOM: the floor measured every frame (the runtime refines it; recentring moves LOCAL) */
+    if (xr3_centered && xri_stageSpace && xri_LocateSpace && xr_room_active()) {
+        XrSpaceLocation sl = {.type = XR_TYPE_SPACE_LOCATION};
+        if (xri_LocateSpace(xri_stageSpace, xri_refSpace, xr3.fs.predictedDisplayTime, &sl) == XR_SUCCESS
+            && (sl.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+            xri_floor_y = sl.pose.position.y, xri_floor_ok = 1;
+            static double tl;
+            if (xr_now() - tl > 10) {
+                tl = xr_now();
+                printf("xr3d: room floor %.2f m below the centred head, fighters raised %.2f m (right stick up/down)\n",
+                       xr3_pos[1] - xri_floor_y, xr3_room_lift);
+            }
+        }
+    }
     return 1;
 }
 
@@ -1589,6 +1839,49 @@ static void xr3_place_world(xrm4 *o, float scale)
     o->m[12] += -s * xr3_dist;
     o->m[13] += -xr3_height;
     o->m[14] += -c * xr3_dist;
+}
+
+/* OpenGL ES writes into an sRGB swapchain ALWAYS convert linear -> sRGB, unless
+   EXT_sRGB_write_control turns it off; the game's colours are already sRGB (washed-out look) */
+static void xri_srgb_raw(void)
+{
+#if defined(__ANDROID__) || defined(M1_GLES)
+    static int ok = -1;
+    if (ok < 0) {
+        const char *e = (const char *)glGetString(GL_EXTENSIONS);
+        ok = e && strstr(e, "GL_EXT_sRGB_write_control") != NULL;
+        printf("xr: sRGB write control %s\n", ok ? "yes (colours written as they are)" : "MISSING");
+    }
+    if (ok) glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+#endif
+}
+
+/* eye i's matrix: game camera space -> clip space (also for the multiview pass) */
+static void xri_eye_mvp(int i, const float model[16], int world, float mvp[16])
+{
+    xrm4 P, V, S, T1, MVP;
+    xrm_persp_fov(&P, &xr3.views[i].fov, 0.05f, 10000.0f);
+    xrm_view_pose(&V, &xr3.views[i].pose);
+    static int once;
+    if (!once) {
+        once = 1;
+        if (getenv("M1_XR_DIST")) xr3_dist = (float)atof(getenv("M1_XR_DIST"));
+        if (getenv("M1_XR_HEIGHT")) xr3_height = (float)atof(getenv("M1_XR_HEIGHT"));
+    }
+    if (world && xr_room_active()) {	/* ROOM: life size, the stage's y = 0 on the real floor */
+        const float h = (xri_floor_ok ? xr3_pos[1] - xri_floor_y : 1.6f) - xr3_room_lift, keep = xr3_height;
+        xr3_height = h;
+        xr3_place_world(&S, 1.0f);
+        xr3_height = keep;
+    }
+    else if (world) xr3_place_world(&S, xr3d_scale);
+    else       xr3_place(&S, xr3d_scale);
+    xrm_mul(&T1, &P, &V);
+    xrm_mul(&MVP, &T1, &S);
+    xrm4 Mo;
+    memcpy(Mo.m, model, sizeof(Mo.m));
+    xrm_mul(&MVP, &MVP, &Mo);
+    memcpy(mvp, MVP.m, sizeof(MVP.m));
 }
 
 int xr_eye_begin(int i, const float model[16], int world, float mvp[16], int *w, int *h)
@@ -1621,9 +1914,61 @@ int xr_eye_begin(int i, const float model[16], int world, float mvp[16], int *w,
         GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         printf("xr3d: eye framebuffer %ux%u status %s\n", v->w, v->h, st == GL_FRAMEBUFFER_COMPLETE ? "complete" : "INCOMPLETE");
     }
+    v->cur_fbo = v->fbo;
     /* anti-aliasing: draw into a multisampled buffer, resolved into the swapchain image at
        xr_eye_resolve / xr_eye_end */
-    const int ns = xr_eye_msaa();
+    int ns = xr_eye_msaa();
+#if defined(__ANDROID__)
+    /* Quest (tiled GPU): GL_EXT_multisampled_render_to_texture keeps the samples in the GPU's tile
+       memory and writes only the resolved picture: no full-size multisampled buffer, no copy.
+       M1_XR_MRTT=0: the plain multisampled buffer + blit below. */
+    {
+        static int mrtt = -1;
+        static PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC ftm;
+        static PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC rsm;
+        if (mrtt < 0) {
+            const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+            ftm = (PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC)eglGetProcAddress("glFramebufferTexture2DMultisampleEXT");
+            rsm = (PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC)eglGetProcAddress("glRenderbufferStorageMultisampleEXT");
+            mrtt = ext && strstr(ext, "GL_EXT_multisampled_render_to_texture") && ftm && rsm
+                   && !(getenv("M1_XR_MRTT") && !atoi(getenv("M1_XR_MRTT")));
+        }
+        if (mrtt && ns > 1) {
+            if (v->rt_n != ns) {
+                if (v->rt_n) {
+                    glDeleteFramebuffers(8, v->rt_fbo), glDeleteRenderbuffers(1, &v->rt_ds);
+                    memset(v->rt_fbo, 0, sizeof(v->rt_fbo)), v->rt_ds = 0;
+                }
+                glGenRenderbuffers(1, &v->rt_ds);
+                glBindRenderbuffer(GL_RENDERBUFFER, v->rt_ds);
+                rsm(GL_RENDERBUFFER, ns, GL_DEPTH24_STENCIL8, v->w, v->h);
+                glBindRenderbuffer(GL_RENDERBUFFER, 0);
+                GLenum st = GL_FRAMEBUFFER_COMPLETE;
+                for (uint32_t k = 0; k < v->imgCount && k < 8; k++) {
+                    glGenFramebuffers(1, &v->rt_fbo[k]);
+                    glBindFramebuffer(GL_FRAMEBUFFER, v->rt_fbo[k]);
+                    ftm(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, v->imgs[k], 0, ns);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, v->rt_ds);
+                    const GLenum s1 = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                    if (s1 != GL_FRAMEBUFFER_COMPLETE) st = s1;
+                }
+                v->rt_n = ns;
+                printf("xr3d: eye anti-aliasing %dx in tile memory %s\n", ns, st == GL_FRAMEBUFFER_COMPLETE ? "on" : "FAILED (plain buffer)");
+                if (st != GL_FRAMEBUFFER_COMPLETE) mrtt = 0;
+            }
+            if (mrtt) {
+                v->cur_fbo = v->rt_fbo[idx < v->imgCount && idx < 8 ? idx : 0];
+                glBindFramebuffer(GL_FRAMEBUFFER, v->cur_fbo);
+                ns = 0;	/* no separate multisampled buffer */
+                v->ms_n = 0;	/* (none made: skip the message below) */
+                if (v->ms_fbo) {
+                    glDeleteFramebuffers(1, &v->ms_fbo), glDeleteRenderbuffers(1, &v->ms_col), glDeleteRenderbuffers(1, &v->ms_ds);
+                    v->ms_fbo = v->ms_col = v->ms_ds = 0;
+                }
+            }
+        }
+    }
+#endif
     if (ns != v->ms_n) {
         if (v->ms_fbo) {
             glDeleteFramebuffers(1, &v->ms_fbo), glDeleteRenderbuffers(1, &v->ms_col), glDeleteRenderbuffers(1, &v->ms_ds);
@@ -1654,33 +1999,13 @@ int xr_eye_begin(int i, const float model[16], int world, float mvp[16], int *w,
     if (v->ms_fbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, v->ms_fbo);
         v->ms_dirty = 1;
+        v->cur_fbo = v->ms_fbo;
     }
+    xri_srgb_raw();
     glViewport(0, 0, v->w, v->h);
     glDisable(GL_SCISSOR_TEST);
 
-    xrm4 P, V, S, T1, MVP;
-    xrm_persp_fov(&P, &xr3.views[i].fov, 0.05f, 10000.0f);
-    xrm_view_pose(&V, &xr3.views[i].pose);
-    static int once;
-    if (!once) {
-        once = 1;
-        if (getenv("M1_XR_DIST")) xr3_dist = (float)atof(getenv("M1_XR_DIST"));
-        if (getenv("M1_XR_HEIGHT")) xr3_height = (float)atof(getenv("M1_XR_HEIGHT"));
-    }
-    if (world && xr_room_active()) {	/* ROOM: life size, the stage's y = 0 on the real floor */
-        const float h = xri_floor_ok ? xr3_pos[1] - xri_floor_y : 1.6f, keep = xr3_height;
-        xr3_height = h;
-        xr3_place_world(&S, 1.0f);
-        xr3_height = keep;
-    }
-    else if (world) xr3_place_world(&S, xr3d_scale);
-    else       xr3_place(&S, xr3d_scale);
-    xrm_mul(&T1, &P, &V);
-    xrm_mul(&MVP, &T1, &S);
-    xrm4 Mo;
-    memcpy(Mo.m, model, sizeof(Mo.m));
-    xrm_mul(&MVP, &MVP, &Mo);
-    memcpy(mvp, MVP.m, sizeof(MVP.m));
+    xri_eye_mvp(i, model, world, mvp);
     *w = v->w; *h = v->h;
     return 1;
 }
@@ -1701,15 +2026,15 @@ void xr_eye_hud(int i, unsigned tex, int rw, int rh)
     if (!xri_screen_ok || !xr3.active || i >= (int)xr3.nviews) return;
     xr_panel_draw(i, tex, rw, rh, 0, 1);
 }
-static void xr_panel_draw(int i, unsigned tex, int rw, int rh, int big, int hud)
+static void xri_panel_mvp(int i, int rw, int rh, int big, int hud, xrm4 *out)
 {
     float aspect = rh > 0 ? (float)rw / (float)rh : 1.3333f;
-    float sw = big ? 2.7f : hud ? 2.2f : 1.6f, sh = sw / aspect;
-    static float hud_y = -100, hud_z;
-    if (hud_y < -99) {	/* M1_XR_HUD_POS="y,z": the HUD's height over the head and distance */
-        hud_y = 0.6f, hud_z = -3.0f;
-        if (getenv("M1_XR_HUD_POS")) sscanf(getenv("M1_XR_HUD_POS"), "%f,%f", &hud_y, &hud_z);
+    static float hud_y = -100, hud_z, hud_w;
+    if (hud_y < -99) {	/* M1_XR_HUD_POS="y,z,width": the HUD's height over the head, distance, width (m) */
+        hud_y = 0.22f, hud_z = -2.6f, hud_w = 1.9f;	/* health bars ~17 deg up, all of it in view (was 0.6, -3, 2.2) */
+        if (getenv("M1_XR_HUD_POS")) sscanf(getenv("M1_XR_HUD_POS"), "%f,%f,%f", &hud_y, &hud_z, &hud_w);
     }
+    float sw = big ? 2.7f : hud ? hud_w : 1.6f, sh = sw / aspect;
     xrm4 P, V, L, W, M, T1, MVP;
     xrm_persp_fov(&P, &xr3.views[i].fov, 0.05f, 10000.0f);
     xrm_view_pose(&V, &xr3.views[i].pose);
@@ -1720,13 +2045,17 @@ static void xr_panel_draw(int i, unsigned tex, int rw, int rh, int big, int hud)
     xrm_mul(&M, &W, &L);
     xrm_mul(&T1, &P, &V);
     xrm_mul(&MVP, &T1, &M);
+    *out = MVP;
+}
+static void xr_panel_state(int hud)
+{
     glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
     if (hud) { glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
     else glDisable(GL_BLEND);
-    glUseProgram(xri_screen_prog);
-    glUniform1f(xri_u_solid, hud ? 0.0f : 1.0f);
-    glUniformMatrix4fv(xri_u_mvp, 1, GL_FALSE, MVP.m);
+}
+static void xr_panel_tex(unsigned tex)
+{
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, tex);
     /* the picture has no mipmaps: the default minifying filter would sample it as black */
@@ -1734,6 +2063,16 @@ static void xr_panel_draw(int i, unsigned tex, int rw, int rh, int big, int hud)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+static void xr_panel_draw(int i, unsigned tex, int rw, int rh, int big, int hud)
+{
+    xrm4 MVP;
+    xri_panel_mvp(i, rw, rh, big, hud, &MVP);
+    xr_panel_state(hud);
+    glUseProgram(xri_screen_prog);
+    glUniform1f(xri_u_solid, hud ? 0.0f : 1.0f);
+    glUniformMatrix4fv(xri_u_mvp, 1, GL_FALSE, MVP.m);
+    xr_panel_tex(tex);
     glUniform1i(xri_u_tex, 0);
     glBindVertexArray(xri_screen_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -1754,12 +2093,16 @@ void xr_eye_resolve(int i)
 }
 
 /* eye anti-aliasing samples: [vr] msaa in voldorium.ini, M1_XR_MSAA, GRAPHICS menu; default 4 */
-static int xr_msaa = -1;
+static int xr_msaa = -1;	/* (declared above for the speed test) */
 int xr_eye_msaa(void)
 {
     if (xr_msaa < 0) {
         const char *s = getenv("M1_XR_MSAA") ? getenv("M1_XR_MSAA") : config_get("vr", "msaa");
+#if defined(__ANDROID__)
+        xr_msaa = s ? atoi(s) : 0;	/* Quest: 4x cost the GPU ~11 ms a frame, 2x ~6 ms (speed test 2026-12-17) */
+#else
         xr_msaa = s ? atoi(s) : 4;
+#endif
         GLint mx = 0;
         glGetIntegerv(GL_MAX_SAMPLES, &mx);
         if (mx > 0 && xr_msaa > mx) xr_msaa = mx;
@@ -1783,8 +2126,42 @@ void xr_eye_msaa_next(void)
 void xr_eye_end(int i)
 {
     xr_eye_resolve(i);
+#if defined(__ANDROID__) || defined(M1_GLES)
+    /* tiled GPU: depth / stencil (and the multisampled colour once resolved) are not needed after
+       the eye, so they are not written back to memory */
+    {
+        XrvView *v = &xri_views[i];
+        static const GLenum ds[2] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT }, all[3] = { GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
+        if (v->ms_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, v->ms_fbo);
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, all);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, v->cur_fbo && v->cur_fbo != v->ms_fbo ? v->cur_fbo : v->fbo);
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, ds);
+    }
+#endif
     XrSwapchainImageReleaseInfo ri = {.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xri_Release(xri_views[i].handle, &ri);
+}
+
+/* the camera feed (Meta) runs only while it is shown: started / paused with its layer */
+static void xri_pt_set(int on)
+{
+    if (!xri_pt_ok || on == xri_pt_running) return;
+    static PFN_xrPassthroughStartFB start; static PFN_xrPassthroughPauseFB pause;
+    static PFN_xrPassthroughLayerResumeFB lresume; static PFN_xrPassthroughLayerPauseFB lpause;
+    if (!start) {
+        xri_GIPA(xri_instance, "xrPassthroughStartFB", (PFN_xrVoidFunction *)&start);
+        xri_GIPA(xri_instance, "xrPassthroughPauseFB", (PFN_xrVoidFunction *)&pause);
+        xri_GIPA(xri_instance, "xrPassthroughLayerResumeFB", (PFN_xrVoidFunction *)&lresume);
+        xri_GIPA(xri_instance, "xrPassthroughLayerPauseFB", (PFN_xrVoidFunction *)&lpause);
+        if (!start || !pause || !lresume || !lpause) { xri_pt_ok = 0; printf("xr: passthrough functions missing\n"); return; }
+    }
+    XrResult a, b;
+    if (on) a = start(xri_pt), b = lresume(xri_ptlayer);
+    else    b = lpause(xri_ptlayer), a = pause(xri_pt);
+    xri_pt_running = on;
+    printf("xr: passthrough %s (%d %d)\n", on ? "started" : "paused", (int)a, (int)b);
 }
 
 void xr_frame_end(void)
@@ -1793,8 +2170,17 @@ void xr_frame_end(void)
     xr3.active = 0;
     XrCompositionLayerProjectionView clpv[XRI_MAX_VIEWS];
     XrCompositionLayerProjection proj = {.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader *layers[1];
+    const XrCompositionLayerBaseHeader *layers[2];
     int nl = 0;
+    XrCompositionLayerPassthroughFB ptly = {0};
+    xri_pt_set(xri_pt_ok && xr3d_mr);
+    const int pt_on = xri_pt_ok && xr3d_mr;	/* Meta: camera layer under the projection */
+    if (pt_on) {
+        ptly.type = XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB;
+        ptly.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        ptly.layerHandle = xri_ptlayer;
+        layers[nl++] = (const XrCompositionLayerBaseHeader *)&ptly;
+    }
     if (xr3.render) {
         for (uint32_t i = 0; i < xr3.nviews; i++) {
             clpv[i] = (XrCompositionLayerProjectionView){.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
@@ -1803,7 +2189,18 @@ void xr_frame_end(void)
             clpv[i].subImage.swapchain = xri_views[i].handle;
             clpv[i].subImage.imageRect.extent.width = xri_views[i].w;
             clpv[i].subImage.imageRect.extent.height = xri_views[i].h;
+#if defined(__ANDROID__)
+            if (xri_mv_used) {	/* both eyes in one picture: layer i */
+                clpv[i].subImage.swapchain = xri_mv_sc;
+                clpv[i].subImage.imageArrayIndex = i;
+                clpv[i].subImage.imageRect.extent.width = xri_mv_w;
+                clpv[i].subImage.imageRect.extent.height = xri_mv_h;
+            }
+#endif
         }
+#if defined(__ANDROID__)
+        xri_mv_used = 0;
+#endif
         proj.space = xri_refSpace;
         proj.viewCount = xr3.nviews;
         proj.views = clpv;
@@ -1812,7 +2209,7 @@ void xr_frame_end(void)
     }
     XrFrameEndInfo ei = {.type = XR_TYPE_FRAME_END_INFO};
     ei.displayTime = xr3.fs.predictedDisplayTime;
-    ei.environmentBlendMode = xr3d_mr ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    ei.environmentBlendMode = xr3d_mr && !pt_on && xri_has_alpha_blend ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     ei.layerCount = nl;
     ei.layers = nl ? layers : NULL;
     XrResult vr = xri_EndFrame(xri_session, &ei);
@@ -1820,3 +2217,169 @@ void xr_frame_end(void)
     static int n;
     if (n < 3) printf("xr3d: EndFrame ok #%d\n", n++);
 }
+
+#if defined(__ANDROID__)
+/* ---- multiview (Quest): both eyes drawn in ONE pass -------------------------------------------
+   GL_OVR_multiview2: one swapchain of 2-layer pictures; the game's polygons are sent once and the
+   vertex shader picks the eye's matrix with gl_ViewID_OVR. Halves the drawing work on the CPU
+   (driver, draw_lists). Eye anti-aliasing in tile memory with
+   GL_OVR_multiview_multisampled_render_to_texture. M1_XR_MULTIVIEW=0: the eyes one after another. */
+static int xri_mv;
+static GLuint xri_mv_img[8], xri_mv_fbo[8], xri_mv_ds;
+static uint32_t xri_mv_n, xri_mv_idx;
+static int xri_mv_fbo_ns = -1;
+static PFNGLFRAMEBUFFERTEXTUREMULTIVIEWOVRPROC mv_ft;
+static PFNGLFRAMEBUFFERTEXTUREMULTISAMPLEMULTIVIEWOVRPROC mv_ftms;
+static GLuint xri_mv_prog;
+static GLint xri_mv_u_mvp = -1, xri_mv_u_tex = -1, xri_mv_u_solid = -1;
+
+static void xri_mv_create(PFN_xrCreateSwapchain create, uint32_t nviews)
+{
+    if (getenv("M1_XR_MULTIVIEW") && !atoi(getenv("M1_XR_MULTIVIEW"))) { printf("xr3d: multiview off (M1_XR_MULTIVIEW=0)\n"); return; }
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    mv_ft = (PFNGLFRAMEBUFFERTEXTUREMULTIVIEWOVRPROC)eglGetProcAddress("glFramebufferTextureMultiviewOVR");
+    mv_ftms = (PFNGLFRAMEBUFFERTEXTUREMULTISAMPLEMULTIVIEWOVRPROC)eglGetProcAddress("glFramebufferTextureMultisampleMultiviewOVR");
+    if (!ext || !strstr(ext, "GL_OVR_multiview2") || !mv_ft || nviews != 2
+        || xri_views[0].w != xri_views[1].w || xri_views[0].h != xri_views[1].h) {
+        printf("xr3d: multiview not available\n");
+        return;
+    }
+    if (!strstr(ext, "GL_OVR_multiview_multisampled_render_to_texture")) mv_ftms = NULL;
+    XrSwapchainCreateInfo scc = {.type = XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    scc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    scc.format = xri_sc_format;
+    scc.sampleCount = 1;
+    scc.width = xri_mv_w = xri_views[0].w;
+    scc.height = xri_mv_h = xri_views[0].h;
+    scc.faceCount = 1;
+    scc.arraySize = 2;
+    scc.mipCount = 1;
+    XrResult r = create(xri_session, &scc, &xri_mv_sc);
+    if (r != XR_SUCCESS) { printf("xr3d: multiview swapchain failed (%d)\n", (int)r); return; }
+    uint32_t n = 0;
+    xri_EnumSCImages(xri_mv_sc, 0, &n, NULL);
+    if (n > 8) n = 8;
+    XrSwapchainImageOpenGLESKHR imgs[8];
+    for (uint32_t j = 0; j < n; j++) imgs[j] = (XrSwapchainImageOpenGLESKHR){.type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR};
+    if (xri_EnumSCImages(xri_mv_sc, n, &n, (XrSwapchainImageBaseHeader *)imgs) != XR_SUCCESS) { printf("xr3d: multiview images failed\n"); return; }
+    xri_mv_n = n;
+    for (uint32_t j = 0; j < n; j++) xri_mv_img[j] = imgs[j].image;
+    /* the panel / HUD shader, both eyes */
+    static const char *vs =
+        "#version 300 es\n#extension GL_OVR_multiview2 : require\nlayout(num_views = 2) in;\nprecision highp float;\n"
+        "in vec2 aPos; in vec2 aUV; out vec2 vUV; uniform mat4 uMVP[2];\n"
+        "void main(){ vUV = aUV; gl_Position = uMVP[gl_ViewID_OVR] * vec4(aPos, 0.0, 1.0); }";
+    GLuint v = xri_compile(GL_VERTEX_SHADER, vs), f = xri_compile(GL_FRAGMENT_SHADER, XR_GLSL_FS);
+    if (!v || !f) return;
+    xri_mv_prog = glCreateProgram();
+    glAttachShader(xri_mv_prog, v);
+    glAttachShader(xri_mv_prog, f);
+    glBindAttribLocation(xri_mv_prog, 0, "aPos");
+    glBindAttribLocation(xri_mv_prog, 1, "aUV");
+    glLinkProgram(xri_mv_prog);
+    glDeleteShader(v), glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(xri_mv_prog, GL_LINK_STATUS, &ok);
+    if (!ok) { printf("xr3d: multiview panel program failed\n"); return; }
+    xri_mv_u_mvp = glGetUniformLocation(xri_mv_prog, "uMVP");
+    xri_mv_u_tex = glGetUniformLocation(xri_mv_prog, "uTex");
+    xri_mv_u_solid = glGetUniformLocation(xri_mv_prog, "uSolid");
+    xri_mv = 1;
+    printf("xr3d: multiview ready (both eyes in one pass, %u pictures %dx%d x2, anti-aliasing %s)\n",
+           n, xri_mv_w, xri_mv_h, mv_ftms ? "in tile memory" : "not available");
+}
+
+int xr_mv_on(void) { return xri_mv; }
+
+/* the frame's 2-layer picture bound for drawing; mvp[0..15] left eye, [16..31] right eye */
+int xr_mv_begin(const float model[16], int world, float mvp[32], int *w, int *h)
+{
+    if (!xri_mv || !xr3.active || xr3.nviews != 2 || !xr3.render) return 0;
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (xri_Acquire(xri_mv_sc, &ai, &idx) != XR_SUCCESS) return 0;
+    XrSwapchainImageWaitInfo wi = {.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = 1000000000;
+    XrSwapchainImageReleaseInfo ri = {.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (xri_Wait(xri_mv_sc, &wi) != XR_SUCCESS) { xri_Release(xri_mv_sc, &ri); return 0; }
+    if (idx >= xri_mv_n) idx = 0;
+    xri_mv_idx = idx;
+    int ns = xr_eye_msaa();
+    if (ns > 1 && !mv_ftms) ns = 0;
+    if (ns < 2) ns = 0;
+    if (ns != xri_mv_fbo_ns) {
+        if (xri_mv_fbo_ns >= 0) {
+            glDeleteFramebuffers((GLsizei)xri_mv_n, xri_mv_fbo);
+            glDeleteTextures(1, &xri_mv_ds);
+        }
+        glGenTextures(1, &xri_mv_ds);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, xri_mv_ds);
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_DEPTH24_STENCIL8, xri_mv_w, xri_mv_h, 2);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+        GLenum st = GL_FRAMEBUFFER_COMPLETE;
+        glGenFramebuffers((GLsizei)xri_mv_n, xri_mv_fbo);
+        for (uint32_t k = 0; k < xri_mv_n; k++) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, xri_mv_fbo[k]);
+            if (ns) {
+                mv_ftms(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, xri_mv_img[k], 0, ns, 0, 2);
+                mv_ftms(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, xri_mv_ds, 0, ns, 0, 2);
+            } else {
+                mv_ft(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, xri_mv_img[k], 0, 0, 2);
+                mv_ft(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, xri_mv_ds, 0, 0, 2);
+            }
+            const GLenum s1 = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+            if (s1 != GL_FRAMEBUFFER_COMPLETE) st = s1;
+        }
+        xri_mv_fbo_ns = ns;
+        printf("xr3d: multiview framebuffers %s, anti-aliasing %dx\n", st == GL_FRAMEBUFFER_COMPLETE ? "complete" : "INCOMPLETE (multiview off)", ns);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            xri_mv = 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            xri_Release(xri_mv_sc, &ri);
+            return 0;
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, xri_mv_fbo[idx]);
+    xri_srgb_raw();
+    glViewport(0, 0, xri_mv_w, xri_mv_h);
+    glDisable(GL_SCISSOR_TEST);
+    xri_eye_mvp(0, model, world, mvp);
+    xri_eye_mvp(1, model, world, mvp + 16);
+    *w = xri_mv_w, *h = xri_mv_h;
+    return 1;
+}
+
+/* the HUD (hud) or the flat picture as a panel, both eyes */
+void xr_mv_panel(unsigned tex, int rw, int rh, int big, int hud)
+{
+    static int show = -1;
+    if (show < 0) show = getenv("M1_XR_PANEL") ? atoi(getenv("M1_XR_PANEL")) : 1;
+    if ((!hud && !show) || !xri_mv_prog) return;
+    xrm4 m[2];
+    xri_panel_mvp(0, rw, rh, big, hud, &m[0]);
+    xri_panel_mvp(1, rw, rh, big, hud, &m[1]);
+    xr_panel_state(hud);
+    glUseProgram(xri_mv_prog);
+    glUniform1f(xri_mv_u_solid, hud ? 0.0f : 1.0f);
+    glUniformMatrix4fv(xri_mv_u_mvp, 2, GL_FALSE, m[0].m);
+    xr_panel_tex(tex);
+    glUniform1i(xri_mv_u_tex, 0);
+    glBindVertexArray(xri_screen_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+}
+
+void xr_mv_end(void)
+{
+    static const GLenum ds[2] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, ds);	/* depth / stencil not written back */
+    XrSwapchainImageReleaseInfo ri = {.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xri_Release(xri_mv_sc, &ri);
+    xri_mv_used = 1;
+}
+#else
+int xr_mv_on(void) { return 0; }
+int xr_mv_begin(const float model[16], int world, float mvp[32], int *w, int *h) { (void)model, (void)world, (void)mvp, (void)w, (void)h; return 0; }
+void xr_mv_panel(unsigned tex, int rw, int rh, int big, int hud) { (void)tex, (void)rw, (void)rh, (void)big, (void)hud; }
+void xr_mv_end(void) {}
+#endif
